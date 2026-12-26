@@ -20,7 +20,12 @@ const portalRoute = "/repository/gradle-plugins/"
 
 func TestCrossOriginRedirectLogs(t *testing.T) {
 	serve := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
-	allowed, registered := remote(t, serve), remote(t, serve)
+	allowed := remote(t, serve)
+	var registeredCalls atomic.Int64
+	registered := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		registeredCalls.Add(1)
+		serve(w, r)
+	})
 	const denied = "https://denied.invalid"
 	const privatePath = "/nonpublic-artifact.jar"
 	const privateQuery = "?token=synthetic-query-value"
@@ -29,6 +34,8 @@ func TestCrossOriginRedirectLogs(t *testing.T) {
 		case "/direct.jar":
 			http.Redirect(w, r, allowed+privatePath+privateQuery, http.StatusFound)
 		case "/registered.jar":
+			http.Redirect(w, r, registered+"/maven2"+privatePath, http.StatusFound)
+		case "/outside-root.jar":
 			http.Redirect(w, r, registered+privatePath, http.StatusFound)
 		case "/denied.jar":
 			http.Redirect(w, r, denied+privatePath+privateQuery, http.StatusFound)
@@ -36,8 +43,10 @@ func TestCrossOriginRedirectLogs(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	c := testConfig(t, src, hostConfig{RedirectOrigins: []string{allowed}})
-	testOrigin(c, registered, "/repository/registered/", hostConfig{CAFile: c.hosts[hostOf(src)].CAFile})
+	c := testConfig(t, src, hostConfig{RedirectOrigins: []string{allowed, registered}})
+	testOrigin(c, registered, "/repository/registered/", hostConfig{
+		CAFile: c.hosts[hostOf(src)].CAFile, MavenPaths: []string{"/maven2/"},
+	})
 	var logs bytes.Buffer
 	p, err := newProxy(context.Background(), c, slog.New(slog.NewJSONHandler(&logs, nil)))
 	if err != nil {
@@ -63,6 +72,7 @@ func TestCrossOriginRedirectLogs(t *testing.T) {
 	}{
 		{"direct.jar", allowed, "upstream redirect accepted", "INFO", "direct", http.StatusOK},
 		{"registered.jar", registered, "upstream redirect accepted", "INFO", "registered", http.StatusOK},
+		{"outside-root.jar", registered, "redirect URL refused by origin resolver", "WARN", "", http.StatusBadGateway},
 		{"denied.jar", denied + ":443", "redirect origin is not allowed", "WARN", "", http.StatusBadGateway},
 	} {
 		logs.Reset()
@@ -82,6 +92,9 @@ func TestCrossOriginRedirectLogs(t *testing.T) {
 		if logged != want {
 			t.Errorf("%s: got %+v, want %+v", tc.path, logged, want)
 		}
+	}
+	if registeredCalls.Load() != 1 {
+		t.Fatalf("registered origin was called %d times; only the allowed redirect should reach it", registeredCalls.Load())
 	}
 }
 
@@ -262,9 +275,9 @@ func TestRedirectRouteRejectsQueryEvenWhenOriginIsAllowed(t *testing.T) {
 func TestOriginURLResolution(t *testing.T) {
 	c := defaultConfig()
 	c.hosts = map[string]*hostConfig{
-		"canonical.invalid": {Mirrors: []string{"preferred.invalid"}},
+		"canonical.invalid": {MavenPaths: []string{"/maven2/"}, Mirrors: []string{"preferred.invalid"}},
 		"alias.invalid":     {SameAs: "canonical.invalid"},
-		"other.invalid:444": {},
+		"other.invalid:444": {MavenPaths: []string{"/maven2/"}},
 	}
 	_, urls := testHostRoutes(t, c)
 	for _, tc := range []struct {
@@ -272,7 +285,7 @@ func TestOriginURLResolution(t *testing.T) {
 		matched         bool
 	}{
 		{"https://canonical.invalid/maven2/item.jar", "canonical.invalid", "maven2/item.jar", true},
-		{"https://canonical.invalid:443/other/a.jar", "canonical.invalid", "other/a.jar", true},
+		{"https://canonical.invalid:443/other/a.jar", "", "", true},
 		{"https://alias.invalid/maven2/item.jar", "alias.invalid", "maven2/item.jar", true},
 		{"https://preferred.invalid/m2/item.jar", "", "", false},
 		{"https://canonical.invalid:444/maven2/a.jar", "", "", false},

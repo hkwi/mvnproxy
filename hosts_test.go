@@ -110,10 +110,10 @@ func TestHostEntriesShareCacheAndMirrorAtOriginLevel(t *testing.T) {
 	c := testHostsConfig(t, map[string]hostConfig{
 		host: {
 			Mirrors: []string{mirror}, Mounts: map[string]string{"/repository/maven-public/": "/maven2/"},
-			MavenPaths: []string{"/maven2/"}, CAFile: ca, ImmutableReleases: true,
+			MavenPaths: []string{"/maven2/", "/another-path/"}, CAFile: ca, ImmutableReleases: true,
 		},
 		alias:  {SameAs: host},
-		portal: {CAFile: ca},
+		portal: {CAFile: ca, MavenPaths: []string{"/m2/"}},
 	}, t.TempDir())
 	mirrorURL, err := url.Parse(mirrorSrv.URL + "/maven2/" + object)
 	if err != nil {
@@ -243,10 +243,10 @@ func TestAddingHostMountAndMirrorPreservesOriginCache(t *testing.T) {
 	})
 	ca := testHostCA(t, originSrv, mirrorSrv)
 	dir := t.TempDir()
-	opts := map[string]hostConfig{host: {CAFile: ca}}
+	opts := map[string]hostConfig{host: {CAFile: ca, MavenPaths: []string{"/maven2/"}}}
 	_, base, client := launch(t, testHostsConfig(t, opts, dir))
 	body(t, request(t, client, "GET", base+"/"+host+"/maven2/"+object, nil), 200)
-	opts[host] = hostConfig{CAFile: ca, Mirrors: []string{mirror}, Mounts: map[string]string{"/repository/new/": "/maven2/"}}
+	opts[host] = hostConfig{CAFile: ca, MavenPaths: []string{"/maven2/"}, Mirrors: []string{mirror}, Mounts: map[string]string{"/repository/new/": "/maven2/"}}
 	_, next, other := launch(t, testHostsConfig(t, opts, dir))
 	res := request(t, other, "GET", next+"/repository/new/"+object, nil)
 	if got := body(t, res, 200); got != "origin artifact" || res.Header.Get("X-Cache") != "HIT" || originCalls.Load() != 1 {
@@ -325,9 +325,11 @@ func TestHostConfigRejectsInvalidOriginsAndMounts(t *testing.T) {
 		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","immutable_releases":false}}`, "cannot be combined"},
 		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","mirrors":[]}}`, "cannot be combined"},
 		{`{"a.invalid":{"concurrency":8}}`, `unknown field "concurrency"`},
+		{`{"a.invalid":{"maven_paths":[]}}`, "maven_paths must contain at least one repository root"},
+		{`{"a.invalid":{"maven_paths":["repo/"]}}`, "invalid maven_paths entry"},
 		{`{"a.invalid":{"instance_id":"bad/id"}}`, "must be a lowercase DNS label"},
-		{`{"a.invalid":{"instance_id":"test"},"b.invalid":{"instance_id":"test"}}`, "duplicate instance_id"},
-		{`{"a.invalid":{"redirect_origins":["http://redirect.invalid"]}}`, "expected HTTPS URL"},
+		{`{"a.invalid":{"instance_id":"test","maven_paths":["/"]},"b.invalid":{"instance_id":"test","maven_paths":["/"]}}`, "duplicate instance_id"},
+		{`{"a.invalid":{"maven_paths":["/maven2/"],"redirect_origins":["http://redirect.invalid"]}}`, "expected HTTPS URL"},
 		{`{"a.invalid":{"source_urls":[]}}`, "unknown field"},
 		{`{"a.invalid":{"upstreams":[]}}`, "unknown field"},
 		{`{"a.invalid":{"username":"example"}}`, `unknown field "username"`},
@@ -335,11 +337,11 @@ func TestHostConfigRejectsInvalidOriginsAndMounts(t *testing.T) {
 		{`{"a.invalid":{"bearer_token_env":"TEST_UNUSED"}}`, `unknown field "bearer_token_env"`},
 		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","mirrors":["c.invalid"]}}`, "cannot be combined"},
 		{`{"https://domain.invalid":{}}`, "invalid origin"},
-		{`{"a.invalid":{"mirrors":["b.invalid"]},"b.invalid":{"same_as":"a.invalid"}}`, "equivalent mirror"},
-		{`{"a.invalid":{"mounts":{"/eager-checks/":"/maven2/"}}}`, "reserved client mount"},
-		{`{"a.invalid":{"mounts":{"/a.invalid/shadow/":"/maven2/"}}}`, "overlaps a host"},
-		{`{"a.invalid":{"mounts":{"/repositories/a/":"/maven2/"}},"b.invalid":{"mounts":{"/repositories/a":"/"}}}`, "duplicate client mount"},
-		{`{"a.invalid":{"mounts":{"/nexus/":"https://other.invalid/"}}}`, "invalid mount"},
+		{`{"a.invalid":{"maven_paths":["/maven2/"],"mirrors":["b.invalid"]},"b.invalid":{"same_as":"a.invalid"}}`, "equivalent mirror"},
+		{`{"a.invalid":{"maven_paths":["/maven2/"],"mounts":{"/eager-checks/":"/maven2/"}}}`, "reserved client mount"},
+		{`{"a.invalid":{"maven_paths":["/maven2/"],"mounts":{"/a.invalid/shadow/":"/maven2/"}}}`, "overlaps a host"},
+		{`{"a.invalid":{"maven_paths":["/maven2/"],"mounts":{"/repositories/a/":"/maven2/"}},"b.invalid":{"maven_paths":["/"],"mounts":{"/repositories/a":"/"}}}`, "duplicate client mount"},
+		{`{"a.invalid":{"maven_paths":["/"],"mounts":{"/nexus/":"https://other.invalid/"}}}`, "invalid mount"},
 	} {
 		c := defaultConfig()
 		hosts, err := readHosts(strings.NewReader(tc.json))
@@ -350,5 +352,60 @@ func TestHostConfigRejectsInvalidOriginsAndMounts(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
 			t.Errorf("configuration %s: got %v; want %q", tc.json, err, tc.diagnostic)
 		}
+	}
+}
+
+func TestMavenPathsGateCacheAndUpstream(t *testing.T) {
+	var calls atomic.Int64
+	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, r.URL.Path)
+	})
+	host := hostOf(up)
+	const alias = "cache-alias.invalid"
+	const blockedSubtree = "blocked/"
+	c := testConfig(t, up, hostConfig{
+		Mounts: map[string]string{
+			route: "/maven2/", "/repository/blocked/": "/" + blockedSubtree,
+		},
+	})
+	c.hosts[alias] = &hostConfig{SameAs: host}
+	_, base, client := launch(t, c)
+	if got := body(t, request(t, client, "GET", base+"/"+host+"/"+blockedSubtree+object, nil), 200); got != "/"+blockedSubtree+object {
+		t.Fatal(got)
+	}
+
+	c.hosts[host].MavenPaths = []string{"/maven2/", "/snapshots/"}
+	p, next, other := launch(t, c)
+	entry := p.open(p.hostNames.forHost(host).resolver.objectKey(blockedSubtree + object))
+	if entry.file == nil {
+		t.Fatal("test requires an existing cache entry in the now-denied subtree")
+	}
+	entry.file.Close()
+
+	for _, path := range []string{
+		"/" + host + "/" + blockedSubtree + object,
+		"/" + alias + "/" + blockedSubtree + object,
+		"/repository/blocked/" + object,
+		"/" + host + "/maven20/" + object,
+	} {
+		for _, method := range []string{"GET", "HEAD"} {
+			body(t, request(t, other, method, next+path, nil), 404)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("a denied path reached the origin, calls=%d", calls.Load())
+	}
+	for _, tc := range []struct{ path, want string }{
+		{route + object, "/maven2/" + object},
+		{"/" + host + "/snapshots/" + object, "/snapshots/" + object},
+		{"/" + alias + "/maven2/" + object, "/maven2/" + object},
+	} {
+		if got := body(t, request(t, other, "GET", next+tc.path, nil), 200); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.path, got, tc.want)
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("expected separate cache fills for the two allowed roots, calls=%d", calls.Load())
 	}
 }

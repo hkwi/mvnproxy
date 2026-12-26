@@ -263,15 +263,19 @@ func reservedMount(first string) bool {
 }
 
 func (h hostConfig) mavenPrefixes() ([]string, error) {
-	var paths []string
+	if h.MavenPaths == nil {
+		return []string{""}, nil
+	}
+	if len(h.MavenPaths) == 0 {
+		return nil, errors.New("maven_paths must contain at least one repository root")
+	}
+	paths := make([]string, 0, len(h.MavenPaths))
 	for _, raw := range h.MavenPaths {
 		prefix, ok := directoryPrefix(raw)
 		if !ok {
-			return nil, fmt.Errorf("invalid Maven path %q", raw)
+			return nil, fmt.Errorf("invalid maven_paths entry %q", raw)
 		}
-		if prefix != "/" {
-			paths = append(paths, strings.TrimPrefix(prefix, "/"))
-		}
+		paths = append(paths, strings.TrimPrefix(prefix, "/"))
 	}
 	sort.Slice(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
 	return paths, nil

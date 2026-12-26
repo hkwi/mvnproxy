@@ -94,9 +94,9 @@ func TestBuiltinCentralWithoutConfig(t *testing.T) {
 
 func TestBuiltinCentralWithOrigins(t *testing.T) {
 	c, err := loadConfig("", writeTestConfig(t, `{
-		"repo.maven.apache.org":{"mirrors":["mirror.invalid"],"mounts":{"/central/":"/maven2/"}},
+		"repo.maven.apache.org":{"maven_paths":["/maven2/"],"mirrors":["mirror.invalid"],"mounts":{"/central/":"/maven2/"}},
 		"central-alias.invalid":{"same_as":"repo1.maven.org"},
-		"another.invalid":{"mounts":{"/repository/maven-public":"/custom/"}}
+		"another.invalid":{"maven_paths":["/custom/"],"mounts":{"/repository/maven-public":"/custom/"}}
 	}`))
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +117,7 @@ func TestBuiltinCentralWithOrigins(t *testing.T) {
 }
 
 func TestBuiltinCentralYieldsToConfiguredMount(t *testing.T) {
-	c, err := loadConfig("", writeTestConfig(t, `{"other.invalid":{"mounts":{"/repository/maven-public":"/custom/"}}}`))
+	c, err := loadConfig("", writeTestConfig(t, `{"other.invalid":{"maven_paths":["/custom/"],"mounts":{"/repository/maven-public":"/custom/"}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}

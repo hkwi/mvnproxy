@@ -31,15 +31,23 @@ func (r *originResolver) accepts(cached record) bool {
 	return cached.Source == r.sourceID && r.hasEndpoint(cached.Endpoint)
 }
 
-func (r *originResolver) mavenPath(object string) mavenPath {
+func (r *originResolver) matchMavenRoot(object string) (string, bool) {
 	for _, prefix := range r.mavenPaths {
-		if relative, ok := strings.CutPrefix(object, prefix); ok {
-			m := classifyMavenPath(relative)
-			m.base = prefix
-			return m
+		if strings.HasPrefix(object, prefix) {
+			return prefix, true
 		}
 	}
-	return classifyMavenPath(object)
+	return "", false
+}
+
+func (r *originResolver) mavenPath(object string) mavenPath {
+	prefix, ok := r.matchMavenRoot(object)
+	if !ok {
+		return mavenPath{}
+	}
+	m := classifyMavenPath(object[len(prefix):])
+	m.base = prefix
+	return m
 }
 
 type proxy struct {
@@ -163,12 +171,16 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		writeFailure(w, failure{status: http.StatusBadRequest})
 		return
 	}
+	r := host.resolver
+	if _, allowed := r.matchMavenRoot(object); !allowed {
+		writeFailure(w, failure{status: http.StatusNotFound})
+		return
+	}
 	p.metrics.requests.Add(1)
 	if req.Method == http.MethodHead {
 		p.serveHead(w, req, host, object)
 		return
 	}
-	r := host.resolver
 	key := r.objectKey(object)
 	if entry := p.openFor(r, key); entry.file != nil {
 		if p.usePositive(r, object, entry.meta) {

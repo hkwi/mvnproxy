@@ -80,7 +80,7 @@ func TestCachedComponentCountsSurvivePruningAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo := originResolver{cacheKey: "repository"}
+	repo := originResolver{cacheKey: "repository", mavenPaths: []string{""}}
 	const pom = "org/example/widget/1/widget-1.pom"
 	const other = "org/example/widget/2/widget-2.jar"
 	seq := 0

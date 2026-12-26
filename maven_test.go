@@ -6,7 +6,10 @@ import (
 )
 
 func TestMavenPathClasses(t *testing.T) {
-	r := originResolver{normalCache: normalCachePolicy{release: time.Hour, metadata: time.Minute, snapshot: time.Second}}
+	r := originResolver{
+		mavenPaths:  []string{""},
+		normalCache: normalCachePolicy{release: time.Hour, metadata: time.Minute, snapshot: time.Second},
+	}
 	for _, tc := range []struct {
 		path string
 		kind mavenPathKind
@@ -27,6 +30,21 @@ func TestMavenPathClasses(t *testing.T) {
 		}
 		if got := r.lifetime(r.mavenPath(tc.path), false); got != tc.ttl {
 			t.Errorf("%s: TTL %s, want %s", tc.path, got, tc.ttl)
+		}
+	}
+}
+
+func TestMavenPathUsesLongestAllowedRoot(t *testing.T) {
+	config := hostConfig{MavenPaths: []string{"/", "/repository/", "/repository/nested/"}}
+	roots, err := config.mavenPrefixes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := originResolver{mavenPaths: roots}
+	for _, root := range []string{"", "repository/", "repository/nested/"} {
+		m := r.mavenPath(root + object)
+		if m.base != root || m.kind != mavenRelease || m.release.groupID() != "org.example" {
+			t.Errorf("%q: unexpected Maven path %+v", root+object, m)
 		}
 	}
 }

@@ -91,15 +91,18 @@ docker run -d --name mvnproxy \
   ghcr.io/hkwi/mvnproxy:v0.1.2 -origins /etc/mvnproxy/origins.json
 ```
 
-A key such as `"origin.example": {}` exposes `/origin.example/` and
-forwards the remaining path to that HTTPS origin. Use `mirrors` for fetch
-priority, `same_as` for equivalent hostnames, and `mounts` for extra
-client-facing paths. Use `maven_paths` for repository roots below a host
-root, such as `/maven2/`. An explicit `repo.maven.apache.org` entry replaces
-the built-in host options. An explicit mount can claim the built-in Nexus
-path. With `same_as`, both hostnames share settings, counters, and cache.
-An origin fetch still uses the hostname in the route, including the hostname
-associated with a custom mount or a redirect destination.
+A key such as `"origin.example": {"maven_paths":["/maven2/"]}` allows requests
+under `/origin.example/maven2/`. Omit `maven_paths` (or use `["/"]`) when
+the Maven repository is rooted at the host's `/`. An empty list is invalid.
+The proxy checks the upstream path before looking in the cache, including
+requests through `mounts`. Paths outside the list return 404.
+
+Use `mirrors` for fetch priority, `same_as` for equivalent hostnames, and
+`mounts` for extra client-facing paths. Equivalent hostnames share the same
+allowlist, settings, counters, and cache, but an origin fetch still uses the
+hostname in the route. An explicit `repo.maven.apache.org` entry replaces
+the built-in host options, including its `/maven2/` allowlist. An explicit
+mount can claim the built-in Nexus path.
 
 By default, a shared instance's cache identity is based on the
 lexicographically first hostname, regardless of where the settings are
@@ -159,8 +162,9 @@ mvnproxy -check-config -config config.full.example.json -origins origins.full.ex
   imposes a usage limit.
 - `known_absent` skips operator-defined path patterns. Use `include` and
   `exclude` to keep private coordinates off public sources.
-- Redirects to registered hostnames use their own cache and mirrors. Other
-  HTTPS destinations need to be listed in `redirect_origins`. Cross-origin
+- Redirects to registered hostnames must match their `maven_paths` and use
+  their cache and mirrors. List other HTTPS delivery hosts in
+  `redirect_origins`; this does not create a client-facing path. Cross-origin
   redirect decisions are logged without paths or query strings.
 - Use one cache directory per process. The disk cache evicts old entries by
   write time as it reaches its size or entry limit. Budget extra disk space

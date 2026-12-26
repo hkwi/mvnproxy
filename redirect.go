@@ -35,5 +35,8 @@ func (names originNames) redirect(target *url.URL) (*redirectedObject, bool) {
 	if target.RawPath != "" || target.RawQuery != "" || target.ForceQuery || !validPath(path) {
 		return nil, true
 	}
+	if _, allowed := host.resolver.matchMavenRoot(path); !allowed {
+		return nil, true
+	}
 	return &redirectedObject{host: host, path: path}, true
 }
