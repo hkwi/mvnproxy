@@ -172,3 +172,23 @@ func TestListenDefaultCanBeSetForContainer(t *testing.T) {
 		t.Fatalf("server override: listen=%q err=%v", c.Listen, err)
 	}
 }
+
+func TestServerConfigSetsIndependentConnectionLimits(t *testing.T) {
+	c, err := loadConfig(writeTestConfig(t, `{"origin_concurrency":5,"origin_tcp_connections":3}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, uc := range c.Upstreams {
+		u, err := parseUpstream(c, name, uc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := u.transports[0]
+		if cap(u.gate.slots) != 5 || tr.MaxConnsPerHost != 3 || tr.MaxIdleConnsPerHost != 3 {
+			t.Fatalf("got request limit=%d, connection limit=%d, idle limit=%d", cap(u.gate.slots), tr.MaxConnsPerHost, tr.MaxIdleConnsPerHost)
+		}
+	}
+	if _, err := loadConfig(writeTestConfig(t, `{"origin_tcp_connections":0}`), ""); err == nil {
+		t.Fatal("zero connection limit was accepted")
+	}
+}

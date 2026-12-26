@@ -194,7 +194,7 @@ func parseUpstream(c config, name string, uc upstreamConfig) (*upstream, error) 
 		u.transports = append(u.transports, &http.Transport{
 			Proxy: proxy, TLSClientConfig: tlsConfig, DisableCompression: true, ForceAttemptHTTP2: true,
 			DialContext:     (&net.Dialer{Timeout: time.Duration(c.ConnectTimeout), KeepAlive: 30 * time.Second}).DialContext,
-			MaxConnsPerHost: min(limit, c.OriginConcurrent), MaxIdleConnsPerHost: min(limit, c.OriginConcurrent),
+			MaxConnsPerHost: c.OriginTCPConns, MaxIdleConnsPerHost: c.OriginTCPConns,
 			MaxIdleConns: 32, IdleConnTimeout: 60 * time.Second, TLSHandshakeTimeout: time.Duration(c.ConnectTimeout),
 			ResponseHeaderTimeout: time.Duration(c.HeaderTimeout), MaxResponseHeaderBytes: 64 << 10,
 		})

@@ -27,8 +27,10 @@ not for the Nexus UI, API, or on-disk data format.
   is local to each running process.
 - **Upstream concurrency control.** Per-upstream and per-destination limits
   cap in-flight requests, including response bodies and redirect hops. This
-  also bounds concurrent HTTP/2 streams, not just TCP connections. Concurrent
-  GETs for the same object share a cache fill.
+  bounds HTTP/2 requests across connections, independently of the TCP limit.
+- **Streaming cache fills.** Ordinary GETs start receiving data as it is
+  downloaded, and concurrent requests for the same file share that transfer.
+  Interrupted downloads do not become cache entries.
 - **Cache policy based on what changes.** Cached Central releases do not
   expire on a timer, subject to upstream cache directives. Expired Central
   metadata, snapshots, and misses are rechecked at the origin only on demand.
@@ -43,7 +45,7 @@ The image listens on port **8081** and exposes Central at
 docker run -d --name mvnproxy \
   -p 127.0.0.1:8081:8081 \
   -v mvnproxy-data:/nexus-data \
-  ghcr.io/hkwi/mvnproxy:main
+  ghcr.io/hkwi/mvnproxy:v0.1.0
 ```
 
 The image runs as UID/GID `200:200` and stores data under `/nexus-data`. If
@@ -81,7 +83,7 @@ docker run -d --name mvnproxy \
   -p 127.0.0.1:8081:8081 \
   -v mvnproxy-data:/nexus-data \
   --mount "type=bind,src=$PWD/origins.example.json,dst=/etc/mvnproxy/origins.json,readonly" \
-  ghcr.io/hkwi/mvnproxy:main -origins /etc/mvnproxy/origins.json
+  ghcr.io/hkwi/mvnproxy:v0.1.0 -origins /etc/mvnproxy/origins.json
 ```
 
 A key such as `"origin.example": {}` exposes `/origin.example/` and
@@ -93,11 +95,17 @@ the built-in host options. Explicit mounts and legacy repositories take
 precedence over the built-in Nexus mount if they already own it.
 
 Use `-config` with [config.example.json](config.example.json) as a starting
-point for server-wide options, including `origin_concurrency` (default 8),
-`queue_timeout`, and cache limits. An explicit `listen` in that file
-overrides the container default. Add `-check-config` to validate options
-without starting a listener. The legacy `upstreams` and `repositories`
-format still works.
+point for server-wide options. `origin_concurrency` defaults to 16 in-flight
+HTTP requests per destination and is also the default per-upstream limit.
+`origin_tcp_connections` independently defaults to 2 connections per
+destination per transport (one transport per upstream and egress setting).
+HTTP/2 can multiplex requests over those connections; HTTP/1.1 is limited
+to one active request per connection. `queue_timeout` bounds waiting for
+an HTTP request slot, not waiting for a TCP connection.
+
+An explicit `listen` overrides the container default. Add `-check-config`
+to validate options without starting a listener. The legacy `upstreams`
+and `repositories` format still works.
 
 ## Operate the cache
 

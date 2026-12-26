@@ -399,8 +399,9 @@ func TestConfigurationAndPublicPaths(t *testing.T) {
 }
 
 func TestHTTP2MultiplexesOneTLSConnection(t *testing.T) {
+	const requests = 16
 	var connections atomic.Int64
-	started, release := make(chan struct{}, 2), make(chan struct{})
+	started, release := make(chan struct{}, requests+1), make(chan struct{})
 	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 {
 			t.Errorf("upstream negotiated %s", r.Proto)
@@ -428,23 +429,27 @@ func TestHTTP2MultiplexesOneTLSConnection(t *testing.T) {
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, base, client := launch(t, testConfig(t, upstreamConfig{URL: s.URL, CAFile: ca}))
+	c := testConfig(t, upstreamConfig{URL: s.URL, CAFile: ca})
+	c.OriginTCPConns = 1
+	_, base, client := launch(t, c)
 	body(t, request(t, client, "GET", base+route+"warm.pom", nil), 200)
 	type outcome struct {
 		res *http.Response
 		err error
 	}
-	results := make(chan outcome, 2)
-	for _, file := range []string{"one.jar", "two.jar"} {
+	results := make(chan outcome, requests)
+	for i := range requests {
 		go func() {
-			res, err := client.Get(base + route + file)
+			res, err := client.Get(base + route + fmt.Sprintf("%d.jar", i))
 			results <- outcome{res, err}
 		}()
 	}
-	await(t, started)
-	await(t, started)
+	for range requests {
+		await(t, started)
+	}
+	body(t, request(t, client, "GET", base+route+"overflow.jar", nil), 503)
 	close(release)
-	for range 2 {
+	for range requests {
 		result := <-results
 		if result.err != nil {
 			t.Fatal(result.err)

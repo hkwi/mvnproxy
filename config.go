@@ -40,6 +40,7 @@ type config struct {
 	MaxNegative      int                       `json:"max_negative_entries"`
 	MaxFills         int                       `json:"max_fills"`
 	OriginConcurrent int                       `json:"origin_concurrency"`
+	OriginTCPConns   int                       `json:"origin_tcp_connections"`
 	ConnectTimeout   duration                  `json:"connect_timeout"`
 	HeaderTimeout    duration                  `json:"header_timeout"`
 	FetchTimeout     duration                  `json:"fetch_timeout"`
@@ -152,8 +153,9 @@ func defaultConfig() config {
 	return config{
 		Listen: listen, CacheDir: "cache", MaxCacheBytes: 20 << 30,
 		MaxObjectBytes: 512 * mib, MaxEntries: 100000, MaxNegative: 10000,
-		MaxFills: 32, OriginConcurrent: 8, ConnectTimeout: duration(5 * time.Second),
-		HeaderTimeout: duration(15 * time.Second), FetchTimeout: duration(2 * time.Minute),
+		MaxFills: 32, OriginConcurrent: 16, OriginTCPConns: 2,
+		ConnectTimeout: duration(5 * time.Second),
+		HeaderTimeout:  duration(15 * time.Second), FetchTimeout: duration(2 * time.Minute),
 		QueueTimeout: duration(3 * time.Second), DefaultCooldown: duration(30 * time.Second),
 		MaxRedirects: 5,
 	}
@@ -180,7 +182,8 @@ func (c config) validate() error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	if c.CacheDir == "" || c.MaxEntries < 1 || c.MaxNegative < 1 || c.MaxFills < 1 ||
-		c.OriginConcurrent < 1 || c.MaxObjectBytes < 1 || c.MaxCacheBytes < headerSize ||
+		c.OriginConcurrent < 1 || c.OriginTCPConns < 1 ||
+		c.MaxObjectBytes < 1 || c.MaxCacheBytes < headerSize ||
 		c.MaxObjectBytes > c.MaxCacheBytes-headerSize {
 		return errors.New("invalid cache or concurrency limits")
 	}
