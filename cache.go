@@ -16,13 +16,17 @@ import (
 	"time"
 )
 
-const headerSize = 4096
+const (
+	headerSize        = 4096
+	noCachedComponent = "-"
+)
 
 type record struct {
 	StoredAt     time.Time
 	Source       string
 	Target       string
 	Endpoint     string `json:",omitempty"`
+	ComponentID  string `json:",omitempty"`
 	Length       int64
 	ContentType  string
 	ETag         string
@@ -36,19 +40,22 @@ type diskEntry struct {
 }
 
 type cacheItem struct {
-	key  string
-	at   time.Time
-	size int64
+	key         string
+	at          time.Time
+	size        int64
+	componentID string
 }
 
 type diskCache struct {
-	dir, stage string
-	maxBytes   int64
-	maxItems   int
-	mu         sync.Mutex
-	items      map[string]*list.Element
-	order      list.List
-	bytes      int64
+	dir, stage   string
+	maxBytes     int64
+	maxItems     int
+	mu           sync.Mutex
+	items        map[string]*list.Element
+	order        list.List
+	bytes        int64
+	components   map[string]int
+	unclassified int
 }
 
 func digest(s string) string {
@@ -60,6 +67,7 @@ func openCache(c config) (*diskCache, error) {
 	d := &diskCache{
 		dir: filepath.Join(c.CacheDir, "objects"), stage: filepath.Join(c.CacheDir, "staging"),
 		maxBytes: c.MaxCacheBytes, maxItems: c.MaxEntries, items: make(map[string]*list.Element),
+		components: make(map[string]int),
 	}
 	for _, path := range []string{d.dir, d.stage} {
 		if err := os.MkdirAll(path, 0700); err != nil {
@@ -94,24 +102,64 @@ func openCache(c config) (*diskCache, error) {
 		if err != nil {
 			return nil, err
 		}
-		items = append(items, cacheItem{key, info.ModTime(), info.Size()})
+		items = append(items, cacheItem{key: key, at: info.ModTime(), size: info.Size()})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
 	for _, item := range items {
 		d.add(item)
 	}
-	return d, d.prune()
+	if err := d.prune(); err != nil {
+		return nil, err
+	}
+	for e := d.order.Front(); e != nil; e = e.Next() {
+		item := e.Value.(cacheItem)
+		f, err := os.Open(filepath.Join(d.dir, item.key))
+		if err != nil {
+			continue
+		}
+		r, err := readRecord(f, item.size)
+		f.Close()
+		if err == nil && r.ComponentID != "" {
+			item.componentID = r.ComponentID
+			e.Value = item
+			d.unclassified--
+			d.countComponent(item.componentID, 1)
+		}
+	}
+	return d, nil
+}
+
+func (d *diskCache) componentCounts() (components, unclassified int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.components), d.unclassified
+}
+
+func (d *diskCache) countComponent(id string, delta int) {
+	switch id {
+	case "":
+		d.unclassified += delta
+	case noCachedComponent:
+	default:
+		d.components[id] += delta
+		if d.components[id] == 0 {
+			delete(d.components, id)
+		}
+	}
 }
 
 func (d *diskCache) add(item cacheItem) {
 	d.forget(item.key)
 	d.items[item.key] = d.order.PushBack(item)
 	d.bytes += item.size
+	d.countComponent(item.componentID, 1)
 }
 
 func (d *diskCache) forget(key string) {
 	if e := d.items[key]; e != nil {
-		d.bytes -= e.Value.(cacheItem).size
+		item := e.Value.(cacheItem)
+		d.bytes -= item.size
+		d.countComponent(item.componentID, -1)
 		delete(d.items, key)
 		d.order.Remove(e)
 	}
@@ -143,23 +191,26 @@ func (d *diskCache) open(key string) (diskEntry, error) {
 	if err != nil {
 		return diskEntry{}, err
 	}
-	var head [headerSize]byte
-	var r record
-	if _, err = io.ReadFull(f, head[:]); err == nil {
-		err = json.Unmarshal(bytes.TrimRight(head[:], "\x00"), &r)
-	}
-	var n int64
+	info, err := f.Stat()
 	if err == nil {
-		var info os.FileInfo
-		if info, err = f.Stat(); err == nil {
-			n = info.Size() - headerSize
+		if r, err := readRecord(f, info.Size()); err == nil {
+			return diskEntry{f, r}, nil
 		}
 	}
-	if err != nil || n < 0 || r.StoredAt.IsZero() || r.Length != n {
-		f.Close()
-		return diskEntry{}, errors.New("invalid cache record")
+	f.Close()
+	return diskEntry{}, errors.New("invalid cache record")
+}
+
+func readRecord(f *os.File, size int64) (record, error) {
+	var head [headerSize]byte
+	var r record
+	if _, err := io.ReadFull(f, head[:]); err == nil {
+		if err := json.Unmarshal(bytes.TrimRight(head[:], "\x00"), &r); err == nil &&
+			size >= headerSize && r.Length == size-headerSize && !r.StoredAt.IsZero() {
+			return r, nil
+		}
 	}
-	return diskEntry{f, r}, nil
+	return record{}, errors.New("invalid cache record")
 }
 
 func (d *diskCache) staging() (*os.File, error) {
@@ -189,6 +240,6 @@ func (d *diskCache) commit(f *os.File, key string, r record) error {
 	if err := os.Rename(f.Name(), filepath.Join(d.dir, key)); err != nil {
 		return err
 	}
-	d.add(cacheItem{key, r.StoredAt, r.Length + headerSize})
+	d.add(cacheItem{key: key, at: r.StoredAt, size: r.Length + headerSize, componentID: r.ComponentID})
 	return d.prune()
 }

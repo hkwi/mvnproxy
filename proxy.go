@@ -32,6 +32,15 @@ func (r repository) objectKey(object string) string {
 	return digest(r.key + "\x00" + object)
 }
 
+func (r repository) componentID(object string) string {
+	m := r.mavenPath(object)
+	version, ok := m.componentVersion(object)
+	if !ok {
+		return noCachedComponent
+	}
+	return digest(strings.Join([]string{r.key, m.base, m.release.groupID(), m.release.artifact, version}, "\x00"))
+}
+
 func (r repository) accepts(cached record) bool {
 	if !r.byHost {
 		return true
@@ -186,6 +195,10 @@ func (p *proxy) awaitWorkers(ctx context.Context) {
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	name, object, ok := p.clientMounts.lookup(req.URL.Path)
+	if ok {
+		p.metrics.repositoryUsage.add(time.Now())
+	}
 	if req.URL.Path == eagerChecksPath && req.URL.RawPath == "" {
 		p.serveEagerChecks(w, req)
 		return
@@ -210,11 +223,10 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	if req.URL.Path == "/metrics" {
 		if req.Method == http.MethodGet {
-			p.metrics.serve(w)
+			p.metrics.serve(w, p.cache)
 		}
 		return
 	}
-	name, object, ok := p.clientMounts.lookup(req.URL.Path)
 	repo, exists := p.repositories[name]
 	if !ok || !exists {
 		writeFailure(w, failure{status: http.StatusNotFound})

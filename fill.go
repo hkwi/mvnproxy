@@ -213,6 +213,7 @@ func (p *proxy) fillRepository(ctx context.Context, f *fill, r repository, objec
 	result.response.Body.Close()
 	meta.Length = n
 	if cacheable {
+		meta.ComponentID = r.componentID(object)
 		if err := p.cache.commit(tmp, key, meta); err != nil {
 			p.log.Error("cache commit failed", "key", key, "error", err)
 		}

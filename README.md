@@ -122,6 +122,18 @@ and `repositories` format still works.
   upstream responses, including redirect hops, but not requests skipped
   during cooldown. The `upstream` label is the configured upstream name or
   `host:<hostname>`; `origin` distinguishes the mirror from the origin server.
+- For comparison with Nexus Community Edition's Usage Center,
+  `maven_proxy_repository_requests_24h` counts client requests to repository
+  mounts, including cache hits and failed requests but excluding health,
+  metrics, and admin endpoints. The rolling window uses minute buckets and
+  resets on restart. With Prometheus history, use
+  `increase(maven_proxy_repository_requests_total[24h])` across restarts.
+  `maven_proxy_cached_components` counts distinct Maven versions by repository
+  and GAV in the disk cache, not individual files. Route aliases share a
+  count; metadata does not create a component. Entries written before this
+  metric was added have no component identity until rewritten and are
+  reported in `maven_proxy_cached_unclassified_objects`. Neither metric
+  imposes a usage limit.
 - A missing file in a known published release is cached for 48 hours by
   default. The proxy requires evidence from the same upstream: a cached POM
   or a fresh version index listing the release. Other misses are cached

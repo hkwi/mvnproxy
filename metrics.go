@@ -32,6 +32,7 @@ type upstreamStats struct {
 }
 
 type metrics struct {
+	repositoryUsage                                                                                                  repositoryUsage
 	requests, hits, fills, joined, negativeHits, upstreamRequests, redirects, routedRedirects, rateLimited, failures atomic.Uint64
 	negativeExtended, negativeDurable, negativeExpired, negativeEvicted                                              atomic.Uint64
 	upstreams                                                                                                        map[string]*upstreamStats
@@ -55,7 +56,7 @@ func (m *metrics) trackUpstream(u *upstream, host string) {
 
 var prometheusLabelEscaper = strings.NewReplacer("\\", "\\\\", "\n", "\\n", "\"", "\\\"")
 
-func (m *metrics) serve(w http.ResponseWriter) {
+func (m *metrics) serve(w http.ResponseWriter, cache *diskCache) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	for _, v := range []struct {
 		name  string
@@ -79,4 +80,5 @@ func (m *metrics) serve(w http.ResponseWriter) {
 			stats.responses[origin].write(w, responses, labels)
 		}
 	}
+	m.repositoryUsage.write(w, cache)
 }
