@@ -35,8 +35,13 @@ type record struct {
 }
 
 type diskEntry struct {
-	file *os.File
+	file cacheReader
 	meta record
+}
+
+type cacheReader interface {
+	io.ReaderAt
+	io.Closer
 }
 
 type cacheItem struct {

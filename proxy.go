@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,6 +63,7 @@ type proxy struct {
 	*upstreamClient
 	ctx          context.Context
 	cache        *diskCache
+	shared       *s3Cache
 	eagerChecks  *eagerCheckRegistry
 	instances    []*originResolver
 	clientMounts clientMounts
@@ -114,9 +116,19 @@ func newProxy(ctx context.Context, c config, logger *slog.Logger) (*proxy, error
 
 func (p *proxy) openStorage() error {
 	var err error
-	p.cache, err = openCache(p.serverConfig)
+	local := p.serverConfig
+	if local.S3Cache != nil {
+		p.shared, err = newS3Cache(p.ctx, local, p.metrics, p.log)
+		if err != nil {
+			return err
+		}
+		p.upstreamClient.shared = p.shared
+		c := local.S3Cache
+		local.CacheDir = filepath.Join(local.CacheDir, "s3-"+digest(strings.TrimSuffix(c.Endpoint, "/")+"\x00"+c.Bucket+"\x00"+strings.TrimSuffix(c.Prefix, "/")))
+	}
+	p.cache, err = openCache(local)
 	if err == nil {
-		p.negative, err = openNegativeCache(p.serverConfig, p.cache.stage, p.log, p.metrics)
+		p.negative, err = openNegativeCache(local, p.cache.stage, p.log, p.metrics)
 	}
 	if err == nil {
 		p.eagerChecks, err = openEagerCheckRegistry(p.CacheDir, p.cache.stage)
@@ -125,6 +137,9 @@ func (p *proxy) openStorage() error {
 }
 
 func (p *proxy) closeIdleConnections() {
+	if p.shared != nil && p.shared.transport != nil {
+		p.shared.transport.CloseIdleConnections()
+	}
 	for _, r := range p.instances {
 		for _, tr := range r.transports {
 			tr.CloseIdleConnections()
@@ -192,7 +207,12 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		p.serveHead(w, req, target)
 		return
 	}
-	if entry := p.openFor(r, target.cacheKey()); entry.file != nil {
+	snap, err := p.readCache(req.Context(), r, target.cacheKey())
+	if err != nil {
+		p.serveStorageFailure(w, req, target)
+		return
+	}
+	if entry := snap.entry; entry.file != nil {
 		if p.usePositive(target, entry.meta) {
 			defer entry.file.Close()
 			p.metrics.hits.Add(1)
@@ -251,6 +271,47 @@ func (p *proxy) openFor(r *originResolver, key string) diskEntry {
 	return entry
 }
 
+var storageUnavailable = failure{status: http.StatusServiceUnavailable}
+
+func (p *proxy) readCache(ctx context.Context, r *originResolver, key string) (cacheSnapshot, error) {
+	if p.shared == nil {
+		return cacheSnapshot{entry: p.openFor(r, key), miss: p.negative.lookup(key, time.Now(), true)}, nil
+	}
+	snap, err := p.shared.open(ctx, key)
+	if err != nil {
+		p.metrics.s3Failures.Add(1)
+		p.log.Warn("shared cache lookup failed", "key", key, "error", err)
+		return cacheSnapshot{}, err
+	}
+	if snap.entry.file != nil && !r.accepts(snap.entry.meta) {
+		snap.entry.file.Close()
+		snap.entry = diskEntry{}
+	}
+	if f, ok := snap.entry.file.(*s3Reader); ok {
+		meta := snap.entry.meta
+		f.localCopy = func() diskEntry {
+			local := p.openFor(r, key)
+			if local.file != nil && local.meta != meta {
+				local.file.Close()
+				return diskEntry{}
+			}
+			return local
+		}
+	}
+	return snap, nil
+}
+
+func (p *proxy) serveStorageFailure(w http.ResponseWriter, req *http.Request, target originObject) {
+	if old := p.openFor(target.host.resolver, target.cacheKey()); old.file != nil {
+		defer old.file.Close()
+		if mayServeStale(old, target, storageUnavailable) {
+			serveEntry(w, req, target.path, old, "STALE")
+			return
+		}
+	}
+	p.replyFailure(w, storageUnavailable)
+}
+
 func isFresh(r record, ttl time.Duration) bool {
 	return ttl > 0 && time.Since(r.StoredAt) < ttl && !hasDirective(r.CacheControl, "no-cache")
 }
@@ -290,7 +351,12 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, target origi
 			return
 		}
 		visited[key] = true
-		old := p.openFor(r, key)
+		snap, err := p.readCache(ctx, r, key)
+		if err != nil {
+			p.serveStorageFailure(w, req, target)
+			return
+		}
+		old := snap.entry
 		var oldMeta *record
 		if old.file != nil {
 			oldMeta = &old.meta
@@ -301,7 +367,7 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, target origi
 			old.file.Close()
 			return
 		}
-		result := p.resolve(ctx, target, http.MethodHead, oldMeta, budget)
+		result := p.resolve(ctx, target, http.MethodHead, oldMeta, snap.miss, budget)
 		if mayServeStale(old, target, result.failure) {
 			serveEntry(w, req, target.path, old, "STALE")
 			old.file.Close()
@@ -341,7 +407,7 @@ type resolved struct {
 	source string
 }
 
-func (p *proxy) resolve(ctx context.Context, target originObject, method string, old *record, budget int) resolved {
+func (p *proxy) resolve(ctx context.Context, target originObject, method string, old *record, miss absence, budget int) resolved {
 	missResult := resolved{upstreamResult: upstreamResult{failure: failure{status: http.StatusNotFound}}}
 	u, object := target.host.resolver, target.path
 	if ctx.Err() != nil {
@@ -358,7 +424,6 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 	registered := p.eagerChecks.matches(m)
 	key := target.cacheKey()
 	now := time.Now()
-	miss := p.negative.lookup(key, now, true)
 	if !u.hasEndpoint(miss.Endpoint) {
 		miss = absence{}
 	}
@@ -382,8 +447,8 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 		if result.cachedMiss {
 			p.metrics.negativeHits.Add(1)
 		}
-		if method == http.MethodGet {
-			p.rememberMiss(target, key, result)
+		if method == http.MethodGet && p.shared == nil {
+			p.rememberMiss(ctx, target, key, result)
 		}
 	} else if result.failure.status != 0 && freshMiss && originOnly {
 		p.metrics.negativeHits.Add(1)
@@ -412,7 +477,10 @@ func (p *proxy) resolveUpstream(ctx context.Context, target originObject, method
 		var result upstreamResult
 		var stop bool
 		if plan.reuseShared && ctx.Err() == nil {
-			result = p.reuseSource(target, source, plan.verifyMirror)
+			result = p.reuseSource(ctx, target, source, plan.verifyMirror)
+			if result.failure == storageUnavailable {
+				return result
+			}
 		}
 		if result.endpoint == "" {
 			result, stop = p.trySource(ctx, target, source, method, old, budget)
@@ -531,5 +599,9 @@ func setHeaders(w http.ResponseWriter, r record, label string) {
 func serveEntry(w http.ResponseWriter, req *http.Request, object string, entry diskEntry, label string) {
 	setHeaders(w, entry.meta, label)
 	mod, _ := http.ParseTime(entry.meta.LastModified)
+	if f, ok := entry.file.(*s3Reader); ok {
+		f.serve(w, req, object, mod, entry.meta.Length)
+		return
+	}
 	http.ServeContent(w, req, path.Base(object), mod, io.NewSectionReader(entry.file, headerSize, entry.meta.Length))
 }
