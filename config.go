@@ -34,7 +34,6 @@ type serverConfig struct {
 	MaxObjectBytes   int64    `json:"max_object_bytes"`
 	MaxEntries       int      `json:"max_entries"`
 	MaxNegative      int      `json:"max_negative_entries"`
-	MaxFills         int      `json:"max_fills"`
 	OriginConcurrent int      `json:"origin_concurrency"`
 	OriginTCPConns   int      `json:"origin_tcp_connections"`
 	ConnectTimeout   duration `json:"connect_timeout"`
@@ -64,7 +63,7 @@ func defaultServerConfig() serverConfig {
 	return serverConfig{
 		Listen: listen, CacheDir: "cache", MaxCacheBytes: 20 << 30,
 		MaxObjectBytes: 512 * mib, MaxEntries: 100000, MaxNegative: 10000,
-		MaxFills: 32, OriginConcurrent: 16, OriginTCPConns: 2,
+		OriginConcurrent: 16, OriginTCPConns: 2,
 		ConnectTimeout: duration(5 * time.Second),
 		HeaderTimeout:  duration(15 * time.Second), FetchTimeout: duration(2 * time.Minute),
 		QueueTimeout: duration(3 * time.Second), DefaultCooldown: duration(30 * time.Second),
@@ -94,7 +93,7 @@ func (c serverConfig) validate() error {
 	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	if c.CacheDir == "" || c.MaxEntries < 1 || c.MaxNegative < 1 || c.MaxFills < 1 ||
+	if c.CacheDir == "" || c.MaxEntries < 1 || c.MaxNegative < 1 ||
 		c.OriginConcurrent < 1 || c.OriginTCPConns < 1 ||
 		c.MaxObjectBytes < 1 || c.MaxCacheBytes < headerSize ||
 		c.MaxObjectBytes > c.MaxCacheBytes-headerSize {

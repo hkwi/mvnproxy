@@ -178,7 +178,6 @@ func TestRoutedRedirectCoalescesCanonicalFill(t *testing.T) {
 			first, second := route, portalRoute
 			if portalFirst {
 				first, second = portalRoute, route
-				c.MaxFills = 1
 			}
 			p, base, client := launch(t, c)
 			a := request(t, client, "GET", base+first+object, nil)

@@ -4,7 +4,6 @@
   "max_object_bytes": 536870912,
   "max_entries": 100000,
   "max_negative_entries": 10000,
-  "max_fills": 32,
   "origin_concurrency": 16,
   "origin_tcp_connections": 2,
   "connect_timeout": "5s",
