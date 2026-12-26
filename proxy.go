@@ -113,6 +113,7 @@ func newProxy(ctx context.Context, c config, logger *slog.Logger) (*proxy, error
 			return nil, err
 		}
 		upstreams[name] = up
+		p.metrics.trackUpstream(up, uc.host)
 		for o := range up.allowed {
 			if p.origins[o] == nil {
 				p.origins[o] = newGate(c.OriginConcurrent)

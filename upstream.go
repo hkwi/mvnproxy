@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -37,6 +36,7 @@ type upstream struct {
 	gate          *gate
 	authority     sourceEndpoint
 	immutable     bool
+	stats         *upstreamStats
 }
 
 type sourceEndpoint struct {
@@ -229,12 +229,15 @@ func (c *cooldown) deadline() time.Time {
 	return c.until
 }
 
-func (c *cooldown) pause(until time.Time) {
+func (c *cooldown) pause(until time.Time) (opened bool) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if until.After(c.until) {
+		now := time.Now()
+		opened = !c.until.After(now) && until.After(now)
 		c.until = until
 	}
-	c.mu.Unlock()
+	return opened
 }
 
 type failure struct {
@@ -426,12 +429,18 @@ func (s *upstreamSet) request(ctx context.Context, u *upstream, source *cooldown
 				"egress_index", i, "error_type", fmt.Sprintf("%T", err), "timeout", isTimeout(err))
 			continue
 		}
+		u.stats.responses[dest].add(resp.StatusCode)
 		if resp.StatusCode == http.StatusTooManyRequests {
 			until := retryDeadline(resp.Header.Get("Retry-After"), time.Now(), time.Duration(s.DefaultCooldown))
-			g.pause(until)
+			opened := g.pause(until)
 			source.pause(until)
 			s.metrics.rateLimited.Add(1)
-			s.log.Warn("upstream rate limited", "upstream", u.name, "origin", dest, "resume_at", until)
+			msg := "upstream rate limited"
+			if opened {
+				msg = "upstream circuit breaker opened"
+			}
+			s.log.Warn(msg, "upstream", u.stats.name, "origin", dest, "status", resp.StatusCode,
+				"circuit_breaker_opened", opened, "resume_at", g.deadline())
 			resp.Body.Close()
 			release()
 			return nil, failure{http.StatusTooManyRequests, until}
@@ -453,25 +462,4 @@ func maxDeadline(a, b time.Time) time.Time {
 		return b
 	}
 	return a
-}
-
-type metrics struct {
-	requests, hits, fills, joined, negativeHits, upstreamRequests, redirects, routedRedirects, rateLimited, failures atomic.Uint64
-	negativeExtended, negativeDurable, negativeExpired, negativeEvicted                                              atomic.Uint64
-}
-
-func (m *metrics) serve(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	for _, v := range []struct {
-		name  string
-		count *atomic.Uint64
-	}{
-		{"requests", &m.requests}, {"hits", &m.hits}, {"fills", &m.fills},
-		{"joined", &m.joined}, {"negative_hits", &m.negativeHits}, {"upstream_requests", &m.upstreamRequests},
-		{"negative_extended", &m.negativeExtended}, {"negative_durable", &m.negativeDurable},
-		{"negative_expired", &m.negativeExpired},
-		{"negative_evicted", &m.negativeEvicted}, {"redirects", &m.redirects}, {"routed_redirects", &m.routedRedirects}, {"upstream_429", &m.rateLimited}, {"failures", &m.failures},
-	} {
-		fmt.Fprintf(w, "maven_proxy_%s_total %d\n", v.name, v.count.Load())
-	}
 }

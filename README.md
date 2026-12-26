@@ -113,6 +113,12 @@ and `repositories` format still works.
   For remote clients, run behind a TLS reverse proxy. Set `client_token_env`
   to the name of a secret environment variable for bearer authentication.
   `GET /healthz` is unauthenticated; `/metrics` uses download authentication.
+- When an origin enters cooldown, the warning `upstream circuit breaker opened`
+  records the origin and `resume_at` deadline, even when a fallback succeeds.
+  `maven_proxy_upstream_responses_total{code,upstream,origin}` counts actual
+  upstream responses, including redirect hops, but not requests skipped
+  during cooldown. The `upstream` label is the configured upstream name or
+  `host:<hostname>`; `origin` distinguishes the mirror from the origin server.
 - A missing file in a known published release is cached for 48 hours by
   default. The proxy requires evidence from the same upstream: a cached POM
   or a fresh version index listing the release. Other misses are cached

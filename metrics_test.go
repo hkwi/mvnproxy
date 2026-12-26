@@ -1,0 +1,104 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestResponseMetricsAndCircuitBreakerLog(t *testing.T) {
+	mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirect.jar":
+			http.Redirect(w, r, "/object.jar", http.StatusFound)
+		case "/object.jar", "/other/object.jar":
+			w.WriteHeader(http.StatusOK)
+		case "/unavailable.jar":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	c := testConfig(t, upstreamConfig{SourceURLs: []sourceURL{
+		{URL: mirror}, {URL: up, Origin: true},
+	}})
+	c.Upstreams["other"] = upstreamConfig{URL: up + "/other"}
+	c.Repositories["other"] = repoConfig{Upstreams: []string{"other"}}
+	var logs bytes.Buffer
+	p, err := newProxy(context.Background(), c, slog.New(slog.NewJSONHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.closeIdleConnections)
+
+	do := func(method, path string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		if w.Code != want {
+			t.Fatalf("%s %s: status=%d; want %d", method, path, w.Code, want)
+		}
+		return w
+	}
+	do(http.MethodHead, route+"redirect.jar", http.StatusOK)
+	do(http.MethodHead, route+"absent.jar", http.StatusNotFound)
+	do(http.MethodHead, route+"unavailable.jar", http.StatusTooManyRequests)
+	do(http.MethodHead, "/repository/other/object.jar", http.StatusOK)
+	text := do(http.MethodGet, "/metrics", http.StatusOK).Body.String()
+	for _, want := range []string{
+		`maven_proxy_upstream_responses_total{code="429",upstream="source-0",origin="` + mirror + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="302",upstream="source-0",origin="` + up + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="200",upstream="source-0",origin="` + up + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="200",upstream="other",origin="` + up + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="404",upstream="source-0",origin="` + up + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="503",upstream="source-0",origin="` + up + `"} 1`,
+		"maven_proxy_upstream_429_total 1",
+	} {
+		if !strings.Contains(text, want+"\n") {
+			t.Errorf("missing %s in metrics:\n%s", want, text)
+		}
+	}
+	opened := 0
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte{'\n'}) {
+		var event struct {
+			Message  string    `json:"msg"`
+			Upstream string    `json:"upstream"`
+			Origin   string    `json:"origin"`
+			Status   int       `json:"status"`
+			Opened   bool      `json:"circuit_breaker_opened"`
+			ResumeAt time.Time `json:"resume_at"`
+		}
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Message != "upstream circuit breaker opened" {
+			continue
+		}
+		opened++
+		if event.Upstream != "source-0" || event.Origin != mirror || event.Status != http.StatusTooManyRequests ||
+			!event.Opened || !event.ResumeAt.After(time.Now()) {
+			t.Errorf("unexpected log event: %+v", event)
+		}
+	}
+	if opened != 1 {
+		t.Errorf("wanted one circuit breaker opening, got %d", opened)
+	}
+}
+
+func TestCooldownReportsOnlyOpeningTransition(t *testing.T) {
+	var c cooldown
+	now := time.Now()
+	if c.pause(now) || !c.pause(now.Add(time.Minute)) || c.pause(now.Add(2*time.Minute)) {
+		t.Fatal("expected only the start of a non-zero cooldown to count as opening")
+	}
+}
