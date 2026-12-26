@@ -50,7 +50,7 @@ func run() error {
 		p.closeIdleConnections()
 	}()
 	server := &http.Server{
-		Addr: c.Listen, Handler: p, ReadHeaderTimeout: 5 * time.Second,
+		Addr: c.Listen, Handler: withAccessLog(p, log), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: time.Duration(c.FetchTimeout) + 30*time.Second,
 		IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10,
 	}
