@@ -11,12 +11,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -401,7 +403,16 @@ func (s *upstreamSet) request(ctx context.Context, u *upstream, source *cooldown
 		if ctx.Err() != nil {
 			break
 		}
-		req, err := http.NewRequestWithContext(ctx, method, target.String(), nil)
+		var sent atomic.Pointer[time.Time]
+		requestCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					now := time.Now()
+					sent.Store(&now)
+				}
+			},
+		})
+		req, err := http.NewRequestWithContext(requestCtx, method, target.String(), nil)
 		if err != nil {
 			break
 		}
@@ -431,7 +442,16 @@ func (s *upstreamSet) request(ctx context.Context, u *upstream, source *cooldown
 		}
 		u.stats.responses[dest].add(resp.StatusCode)
 		if resp.StatusCode == http.StatusTooManyRequests {
-			until := retryDeadline(resp.Header.Get("Retry-After"), time.Now(), time.Duration(s.DefaultCooldown))
+			now := time.Now()
+			var upstreamWait time.Duration
+			if start := sent.Load(); start != nil && start.Before(now) {
+				upstreamWait = now.Sub(*start)
+			}
+			fallback := upstreamWait
+			if fallback == 0 {
+				fallback = time.Duration(s.DefaultCooldown)
+			}
+			until := retryDeadline(resp.Header.Get("Retry-After"), now, fallback)
 			opened := g.pause(until)
 			source.pause(until)
 			s.metrics.rateLimited.Add(1)
@@ -440,7 +460,7 @@ func (s *upstreamSet) request(ctx context.Context, u *upstream, source *cooldown
 				msg = "upstream circuit breaker opened"
 			}
 			s.log.Warn(msg, "upstream", u.stats.name, "origin", dest, "status", resp.StatusCode,
-				"circuit_breaker_opened", opened, "resume_at", g.deadline())
+				"circuit_breaker_opened", opened, "upstream_wait_ms", upstreamWait.Milliseconds(), "resume_at", g.deadline())
 			resp.Body.Close()
 			release()
 			return nil, failure{http.StatusTooManyRequests, until}

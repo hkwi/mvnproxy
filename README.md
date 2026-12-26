@@ -20,8 +20,11 @@ not for the Nexus UI, API, or on-disk data format.
   resolver, rather than bypassing the mirror or its cache.
 - **`Retry-After` circuit breaker.** When Central returns HTTP 429, mvnproxy
   stops sending traffic to it until the delay or HTTP date in `Retry-After`.
-  The fallback is 30 seconds if the header is missing or invalid. The same
-  rule applies to other upstreams. A request does not sleep through cooldown
+  Without a valid header, it waits the same amount of time again, measured
+  from sending the request to receiving the 429 headers. Local queueing and
+  connection setup do not count. If the delay cannot be measured,
+  `default_cooldown` applies (30 seconds by default). The same rule applies
+  to other upstreams. A request does not sleep through cooldown
   or retry via an equivalent hostname or another egress proxy; an eligible
   independent source or cached response can still serve it. Cooldown state
   is local to each running process.

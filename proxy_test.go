@@ -186,6 +186,57 @@ func TestRateLimitDoesNotRotateEgressOrMirrors(t *testing.T) {
 	}
 }
 
+func TestRateLimitWithoutValidRetryAfterUsesUpstreamWait(t *testing.T) {
+	const dialDelay = 300 * time.Millisecond
+	const upstreamDelay = 60 * time.Millisecond
+	for _, tc := range []struct {
+		proto      int
+		retryAfter string
+	}{{1, ""}, {2, "invalid"}} {
+		t.Run(fmt.Sprintf("HTTP%d", tc.proto), func(t *testing.T) {
+			replied := make(chan time.Time, 1)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != tc.proto {
+					t.Errorf("upstream negotiated %s", r.Proto)
+				}
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				time.Sleep(upstreamDelay)
+				replied <- time.Now()
+				w.WriteHeader(http.StatusTooManyRequests)
+			}))
+			srv.EnableHTTP2 = tc.proto == 2
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+
+			c := testConfig(t, upstreamConfig{URL: srv.URL, CAFile: testHostCA(t, srv)})
+			p, base, client := launch(t, c)
+			up := p.repositories["public"].upstreams[0]
+			tr := up.transports[0]
+			dial := tr.DialContext
+			tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				select {
+				case <-time.After(dialDelay):
+					return dial(ctx, network, address)
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			body(t, request(t, client, "HEAD", base+route+object, nil), 429)
+			until := p.origins[origin(up.endpoints[0].base)].deadline()
+			select {
+			case responseTime := <-replied:
+				if got := until.Sub(responseTime); got < upstreamDelay/2 || got >= dialDelay {
+					t.Errorf("post-response cooldown = %v; want about %v, excluding the %v dial delay", got, upstreamDelay, dialDelay)
+				}
+			default:
+				t.Fatal("upstream never returned a 429")
+			}
+		})
+	}
+}
+
 func TestTransportFailureCanUseNextEgress(t *testing.T) {
 	var used atomic.Int64
 	broken := remote(t, func(w http.ResponseWriter, r *http.Request) {
