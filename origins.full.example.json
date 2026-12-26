@@ -1,0 +1,38 @@
+{
+  "repo.example": {
+    "instance_id": "internal-maven",
+    "mirrors": ["mirror.example"],
+    "mounts": {
+      "/repository/internal/": "/maven2/"
+    },
+    "maven_paths": ["/maven2/"],
+    "redirect_origins": ["https://artifacts.example"],
+    "ca_file": "",
+    "proxies": ["direct"],
+    "immutable_releases": true,
+    "concurrency": 8,
+    "include": ["^maven2/(com|org)/example/"],
+    "exclude": ["^maven2/com/example/private/"],
+    "known_absent": ["^maven2/com/example/retired/"],
+    "normal_cache": {
+      "release_ttl": "168h",
+      "metadata_ttl": "24h",
+      "snapshot_ttl": "24h",
+      "negative_ttl": "24h",
+      "release_negative_ttl": "48h",
+      "unverified_release_negative_ttl": "48h"
+    },
+    "eager_cache": {
+      "metadata_ttl": "5m",
+      "snapshot_ttl": "1m",
+      "negative_ttl": "5m"
+    },
+    "stale_if_error": "24h"
+  },
+  "repo-alt.example": {
+    "same_as": "repo.example"
+  },
+  "repo-bearer.example": {
+    "bearer_token_env": "MVNPROXY_EXAMPLE_ORIGIN_BEARER_TOKEN"
+  }
+}

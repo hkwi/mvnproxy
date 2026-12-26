@@ -254,20 +254,88 @@ func TestAddingHostMountAndMirrorPreservesOriginCache(t *testing.T) {
 	}
 }
 
+func TestMovingSharedSettingsBetweenNamesPreservesCache(t *testing.T) {
+	var firstCalls, secondCalls atomic.Int64
+	firstSrv, first := tlsHost(t, func(w http.ResponseWriter, r *http.Request) {
+		firstCalls.Add(1)
+		fmt.Fprint(w, "from first name")
+	})
+	secondSrv, second := tlsHost(t, func(w http.ResponseWriter, r *http.Request) {
+		secondCalls.Add(1)
+		fmt.Fprint(w, "from second name")
+	})
+	ca := testHostCA(t, firstSrv, secondSrv)
+	dir := t.TempDir()
+	a, base, client := launch(t, testHostsConfig(t, map[string]hostConfig{
+		first: {CAFile: ca}, second: {SameAs: first},
+	}, dir))
+	body(t, request(t, client, "GET", base+"/"+first+"/"+object, nil), 200)
+
+	b, next, nextClient := launch(t, testHostsConfig(t, map[string]hostConfig{
+		first: {SameAs: second}, second: {CAFile: ca},
+	}, dir))
+	before := a.hostNames.forHost(first).resolver
+	after := b.hostNames.forHost(second).resolver
+	if before.metricName != after.metricName || before.negativeKey(object) != after.negativeKey(object) || before.authority.id != after.authority.id {
+		t.Fatal("moving the shared settings changed the instance's metrics or cache provenance")
+	}
+	res := request(t, nextClient, "GET", next+"/"+second+"/"+object, nil)
+	if got := body(t, res, 200); got != "from first name" || res.Header.Get("X-Cache") != "HIT" {
+		t.Fatalf("cache was not reused: body=%q X-Cache=%q", got, res.Header.Get("X-Cache"))
+	}
+	if got := body(t, request(t, nextClient, "GET", next+"/"+second+"/uncached.jar", nil), 200); got != "from second name" {
+		t.Fatalf("uncached request did not use the selected hostname: %q", got)
+	}
+	if firstCalls.Load() != 1 || secondCalls.Load() != 1 {
+		t.Fatalf("unexpected origin requests: first=%d second=%d", firstCalls.Load(), secondCalls.Load())
+	}
+}
+
+func TestExplicitInstanceIDSurvivesHostnameChanges(t *testing.T) {
+	build := func(json, name string) originHost {
+		t.Helper()
+		c := defaultConfig()
+		var err error
+		c.hosts, err = readHosts(strings.NewReader(json))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, names := testHostRoutes(t, c)
+		return names.forHost(name)
+	}
+	before := build(`{"old.invalid":{"instance_id":"private"}}`, "old.invalid")
+	after := build(`{"new.invalid":{"instance_id":"private"},"another.invalid":{"same_as":"new.invalid"}}`, "new.invalid")
+	a, b := before.resolver, after.resolver
+	if a.cacheKey != b.cacheKey || a.sourceID != b.sourceID || a.authority.id != b.authority.id {
+		t.Fatal("hostname change altered the cache identity of the explicitly named instance")
+	}
+	if a.metricName != "host:old.invalid" || b.metricName != "host:another.invalid" {
+		t.Fatalf("metric labels did not follow configured hostnames: %q, %q", a.metricName, b.metricName)
+	}
+	if dest := after.authorityEndpoint().objectURL(object); dest.Host != "new.invalid" {
+		t.Fatalf("instance identity changed the fetch hostname: %q", dest.Host)
+	}
+}
+
 func TestHostConfigRejectsInvalidOriginsAndMounts(t *testing.T) {
 	for _, tc := range []struct{ json, diagnostic string }{
 		{`{"domain.invalid":{"same_as":"missing.invalid"}}`, "unknown same_as"},
 		{`{"a.invalid":{"same_as":"b.invalid"},"b.invalid":{"same_as":"a.invalid"}}`, "cycle"},
-		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","negative_ttl":"0s"}}`, "cannot be combined"},
+		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","normal_cache":{"negative_ttl":"24h"}}}`, "cannot be combined"},
 		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","immutable_releases":false}}`, "cannot be combined"},
 		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","mirrors":[]}}`, "cannot be combined"},
 		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","concurrency":0}}`, "cannot be combined"},
+		{`{"a.invalid":{"instance_id":"bad/id"}}`, "must be a lowercase DNS label"},
+		{`{"a.invalid":{"instance_id":"test"},"b.invalid":{"instance_id":"test"}}`, "duplicate instance_id"},
+		{`{"a.invalid":{"redirect_origins":["http://redirect.invalid"]}}`, "expected HTTPS URL"},
 		{`{"a.invalid":{"source_urls":[]}}`, "unknown field"},
 		{`{"a.invalid":{"upstreams":[]}}`, "unknown field"},
+		{`{"a.invalid":{"username":"example"}}`, `unknown field "username"`},
+		{`{"a.invalid":{"password_env":"TEST_UNUSED"}}`, `unknown field "password_env"`},
 		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","mirrors":["c.invalid"]}}`, "cannot be combined"},
 		{`{"https://domain.invalid":{}}`, "invalid origin"},
 		{`{"a.invalid":{"mirrors":["b.invalid"]},"b.invalid":{"same_as":"a.invalid"}}`, "equivalent mirror"},
-		{`{"a.invalid":{"mounts":{"/admin/eager-checks/":"/maven2/"}}}`, "reserved client mount"},
+		{`{"a.invalid":{"mounts":{"/eager-checks/":"/maven2/"}}}`, "reserved client mount"},
 		{`{"a.invalid":{"mounts":{"/a.invalid/shadow/":"/maven2/"}}}`, "overlaps a host"},
 		{`{"a.invalid":{"mounts":{"/repositories/a/":"/maven2/"}},"b.invalid":{"mounts":{"/repositories/a":"/"}}}`, "duplicate client mount"},
 		{`{"a.invalid":{"mounts":{"/nexus/":"https://other.invalid/"}}}`, "invalid mount"},

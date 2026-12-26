@@ -12,10 +12,9 @@ type negativePolicy struct {
 	unverifiedSet                   bool
 }
 
-func newNegativePolicy(c hostConfig) negativePolicy {
-	ordinary := ttl(c.NegativeTTL, 5*time.Minute)
+func newNegativePolicy(c normalCacheConfig) negativePolicy {
 	return negativePolicy{
-		ordinary:      ordinary,
+		ordinary:      ttl(c.NegativeTTL, minNormalTTL),
 		published:     ttl(c.ReleaseNegativeTTL, 48*time.Hour),
 		unverified:    ttl(c.UnverifiedReleaseNegativeTTL, 0),
 		unverifiedSet: c.UnverifiedReleaseNegativeTTL != nil,
@@ -27,8 +26,8 @@ func (u *originResolver) negativeKey(object string) string {
 }
 
 func (p *proxy) rememberMiss(r *originResolver, object, key, endpoint string) {
-	policy := r.negative
-	if policy.ordinary <= 0 {
+	policy := r.normalCache.negative
+	if endpoint == "" || policy.ordinary <= 0 {
 		return
 	}
 	life, durable := policy.ordinary, false
@@ -47,7 +46,8 @@ func (p *proxy) rememberMiss(r *originResolver, object, key, endpoint string) {
 	if life > policy.ordinary {
 		p.metrics.negativeExtended.Add(1)
 	}
-	p.negative.store(key, absence{Until: time.Now().Add(life), Endpoint: endpoint}, durable)
+	now := time.Now()
+	p.negative.store(key, absence{CheckedAt: now, Until: now.Add(life), Endpoint: endpoint}, durable)
 }
 
 func (p *proxy) hasReleaseEvidence(r *originResolver, m mavenPath) bool {
@@ -80,7 +80,7 @@ func (p *proxy) hasReleaseEvidence(r *originResolver, m mavenPath) bool {
 		Artifact string   `xml:"artifactId"`
 		Versions []string `xml:"versioning>versions>version"`
 	}
-	if r.metadataTTL <= 0 || !p.readReleaseEvidence(r, m.base+c.metadataPath(), r.metadataTTL, &metadata) ||
+	if !p.readReleaseEvidence(r, m.base+c.metadataPath(), r.normalCache.metadata, &metadata) ||
 		strings.TrimSpace(metadata.Group) != c.groupID() || strings.TrimSpace(metadata.Artifact) != c.artifact {
 		return false
 	}

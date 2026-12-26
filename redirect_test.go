@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -12,6 +17,73 @@ import (
 )
 
 const portalRoute = "/repository/gradle-plugins/"
+
+func TestCrossOriginRedirectLogs(t *testing.T) {
+	serve := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
+	allowed, registered := remote(t, serve), remote(t, serve)
+	const denied = "https://denied.invalid"
+	const privatePath = "/nonpublic-artifact.jar"
+	const privateQuery = "?token=synthetic-query-value"
+	src := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/direct.jar":
+			http.Redirect(w, r, allowed+privatePath+privateQuery, http.StatusFound)
+		case "/registered.jar":
+			http.Redirect(w, r, registered+privatePath, http.StatusFound)
+		case "/denied.jar":
+			http.Redirect(w, r, denied+privatePath+privateQuery, http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	c := testConfig(t, src, hostConfig{RedirectOrigins: []string{allowed}})
+	testOrigin(c, registered, "/repository/registered/", hostConfig{CAFile: c.hosts[hostOf(src)].CAFile})
+	var logs bytes.Buffer
+	p, err := newProxy(context.Background(), c, slog.New(slog.NewJSONHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.closeIdleConnections)
+	if err := p.openStorage(); err != nil {
+		t.Fatal(err)
+	}
+	type entry struct {
+		Message  string `json:"msg"`
+		Level    string `json:"level"`
+		Upstream string `json:"upstream"`
+		Source   string `json:"from_origin"`
+		Target   string `json:"origin"`
+		Route    string `json:"route"`
+		Status   int    `json:"status"`
+		Hops     int    `json:"hops"`
+	}
+	for _, tc := range []struct {
+		path, target, message, level, route string
+		status                              int
+	}{
+		{"direct.jar", allowed, "upstream redirect accepted", "INFO", "direct", http.StatusOK},
+		{"registered.jar", registered, "upstream redirect accepted", "INFO", "registered", http.StatusOK},
+		{"denied.jar", denied + ":443", "redirect origin is not allowed", "WARN", "", http.StatusBadGateway},
+	} {
+		logs.Reset()
+		resp := httptest.NewRecorder()
+		p.ServeHTTP(resp, httptest.NewRequest(http.MethodHead, route+tc.path, nil))
+		if resp.Code != tc.status {
+			t.Fatalf("%s: got status %d, want %d", tc.path, resp.Code, tc.status)
+		}
+		if strings.Contains(logs.String(), privatePath) || strings.Contains(logs.String(), "synthetic-query-value") {
+			t.Fatalf("redirect path or query leaked in logs: %s", logs.String())
+		}
+		var logged entry
+		if err := json.Unmarshal(logs.Bytes(), &logged); err != nil {
+			t.Fatalf("%s: expected one JSON log entry: %v (logs=%q)", tc.path, err, logs.String())
+		}
+		want := entry{Message: tc.message, Level: tc.level, Upstream: "host:" + hostOf(src), Source: src, Target: tc.target, Route: tc.route, Status: http.StatusFound, Hops: 1}
+		if logged != want {
+			t.Errorf("%s: got %+v, want %+v", tc.path, logged, want)
+		}
+	}
+}
 
 func routeConfig(t *testing.T, portal, canonical, preferred string) config {
 	t.Helper()

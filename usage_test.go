@@ -51,6 +51,9 @@ func TestRepositoryUsageMetrics(t *testing.T) {
 		{"PUT", route + object, 405},
 		{"GET", "/unregistered/" + object, 404},
 		{"GET", "/healthz", 200},
+		{"GET", "/eager-checks", 200},
+		{"GET", "/user_request/eager-checks", 404},
+		{"GET", "/admin/eager-checks", 404},
 	} {
 		body(t, request(t, client, tc.method, base+tc.path, nil), tc.status)
 	}

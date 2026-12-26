@@ -22,8 +22,9 @@ type negativeEntry struct {
 }
 
 type absence struct {
-	Until    time.Time `json:"until"`
-	Endpoint string    `json:"endpoint,omitempty"`
+	CheckedAt time.Time `json:"checked_at"`
+	Until     time.Time `json:"until"`
+	Endpoint  string    `json:"endpoint"`
 }
 
 type negativeCache struct {
@@ -49,7 +50,6 @@ func openNegativeCache(c serverConfig, staging string, log *slog.Logger, m *metr
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
 	var live []negativeEntry
 	for _, f := range files {
 		key := f.Name()
@@ -60,12 +60,8 @@ func openNegativeCache(c serverConfig, staging string, log *slog.Logger, m *metr
 			continue
 		}
 		a, err := readNegative(filepath.Join(n.dir, key))
-		if err != nil || a.Endpoint == "" && !now.Before(a.Until) {
-			if err != nil {
-				n.log.Warn("negative cache read failed", "key", key, "error", err)
-			} else {
-				n.metrics.negativeExpired.Add(1)
-			}
+		if err != nil {
+			n.log.Warn("negative cache read failed", "key", key, "error", err)
 			n.unlink(key)
 			continue
 		}
@@ -88,12 +84,8 @@ func readNegative(file string) (absence, error) {
 	if err != nil || len(b) == 0 || len(b) > 256 {
 		return absence{}, errors.New("invalid negative cache record")
 	}
-	if b[0] != '{' {
-		until, err := time.Parse(time.RFC3339Nano, string(b))
-		return absence{Until: until}, err
-	}
 	var a absence
-	if err := json.Unmarshal(b, &a); err != nil || a.Until.IsZero() {
+	if err := json.Unmarshal(b, &a); err != nil || a.Until.IsZero() || a.Endpoint == "" {
 		return absence{}, errors.New("invalid negative cache record")
 	}
 	return a, nil
@@ -125,10 +117,6 @@ func (n *negativeCache) lookup(key string, now time.Time, retainExpired bool) ab
 		n.remove(e)
 	}
 	return cur.absence
-}
-
-func (n *negativeCache) add(key string, until time.Time, persistent bool) {
-	n.store(key, absence{Until: until}, persistent)
 }
 
 func (n *negativeCache) store(key string, a absence, persistent bool) {

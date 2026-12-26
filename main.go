@@ -21,7 +21,7 @@ func main() {
 }
 
 func run() error {
-	file := flag.String("config", "", "server JSON configuration (uses config.json if present and -origins is unset)")
+	file := flag.String("config", "", "server JSON configuration (uses config.json if present)")
 	hosts := flag.String("origins", "", "JSON configuration keyed by origin hostname")
 	check := flag.Bool("check-config", false, "validate configuration and exit")
 	flag.Parse()
@@ -79,22 +79,20 @@ func run() error {
 
 func loadConfig(server, hosts string) (config, error) {
 	c := defaultConfig()
-	implicitServer := server == "" && hosts == ""
+	implicitServer := server == ""
 	if implicitServer {
 		server = "config.json"
 	}
-	if server != "" {
-		f, err := os.Open(server)
-		switch {
-		case err == nil:
-			c.serverConfig, err = decodeConfig(f)
-			f.Close()
-			if err != nil {
-				return c, err
-			}
-		case !implicitServer || !errors.Is(err, os.ErrNotExist):
+	f, err := os.Open(server)
+	switch {
+	case err == nil:
+		c.serverConfig, err = decodeConfig(f)
+		f.Close()
+		if err != nil {
 			return c, err
 		}
+	case !implicitServer || !errors.Is(err, os.ErrNotExist):
+		return c, err
 	}
 	var registered map[string]*hostConfig
 	if hosts != "" {

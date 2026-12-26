@@ -391,8 +391,11 @@ func TestStaleRevalidationAndCooldown(t *testing.T) {
 	})
 	c := testConfig(t, up)
 	zero := duration(0)
-	c.hosts[hostOf(up)].MetadataTTL = &zero
-	_, base, client := launch(t, c)
+	c.hosts[hostOf(up)].EagerCache = &eagerCacheConfig{MetadataTTL: &zero}
+	p, base, client := launch(t, c)
+	if err := p.eagerChecks.change(eagerCheck{ArtifactID: "widget"}, true); err != nil {
+		t.Fatal(err)
+	}
 	for i := range 4 {
 		r := request(t, client, "GET", base+route+"org/example/widget/maven-metadata.xml", nil)
 		if content := body(t, r, 200); content != "<metadata/>" || (i >= 2) != (r.Header.Get("X-Cache") == "STALE") {
@@ -444,30 +447,28 @@ func TestRetryAfterForms(t *testing.T) {
 }
 
 func TestConfigurationAndPublicPaths(t *testing.T) {
-	if _, err := decodeConfig(strings.NewReader(`{"unknown":true}`)); err == nil {
-		t.Fatal("unknown configuration accepted")
+	for _, key := range []string{"unknown", "admin_token_env", "client_token_env"} {
+		if _, err := decodeConfig(strings.NewReader(`{"` + key + `":"TEST_UNUSED"}`)); err == nil ||
+			!strings.Contains(err.Error(), `unknown field "`+key+`"`) {
+			t.Fatalf("expected %q to be rejected, got %v", key, err)
+		}
 	}
-	t.Setenv("CLIENT_TOKEN", "test-auth")
 	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" || r.Method != http.MethodHead {
 			t.Errorf("unexpected upstream request %s %v", r.Method, r.Header)
 		}
 		w.Header().Set("Content-Length", "100")
 	})
-	c := testConfig(t, up)
-	c.ClientTokenEnv = "CLIENT_TOKEN"
-	_, base, client := launch(t, c)
-	auth := map[string]string{"Authorization": "Bearer test-auth"}
-	body(t, request(t, client, "GET", base+route+object, nil), 401)
-	body(t, request(t, client, "PUT", base+route+object, auth), 405)
+	_, base, client := launch(t, testConfig(t, up))
+	body(t, request(t, client, "PUT", base+route+object, nil), 405)
 	for _, p := range []string{"../file", "%2e%2e/file", "path%2Ffile", "x?y=1"} {
-		body(t, request(t, client, "GET", base+route+p, auth), 400)
+		body(t, request(t, client, "GET", base+route+p, nil), 400)
 	}
-	res := request(t, client, "HEAD", base+route+object, auth)
+	res := request(t, client, "HEAD", base+route+object, nil)
 	if res.StatusCode != 200 || res.ContentLength != 100 {
 		t.Fatalf("upstream HEAD: status=%d, length=%d", res.StatusCode, res.ContentLength)
 	}
-	metrics := request(t, client, "GET", base+"/metrics", auth)
+	metrics := request(t, client, "GET", base+"/metrics", nil)
 	if out := body(t, metrics, 200); !bytes.Contains([]byte(out), []byte("maven_proxy_upstream_requests_total 1")) {
 		t.Fatalf("metrics: %s", out)
 	}

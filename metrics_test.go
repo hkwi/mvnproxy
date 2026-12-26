@@ -30,7 +30,8 @@ func TestResponseMetricsAndCircuitBreakerLog(t *testing.T) {
 		}
 	})
 	other := remote(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	c := testConfig(t, up, hostConfig{Mirrors: []string{hostOf(mirror)}})
+	const instanceID = "test-cache-instance"
+	c := testConfig(t, up, hostConfig{InstanceID: instanceID, Mirrors: []string{hostOf(mirror)}})
 	testOrigin(c, other, "/repository/other/", hostConfig{CAFile: c.hosts[hostOf(up)].CAFile})
 	var logs bytes.Buffer
 	p, err := newProxy(context.Background(), c, slog.New(slog.NewJSONHandler(&logs, nil)))
@@ -56,6 +57,9 @@ func TestResponseMetricsAndCircuitBreakerLog(t *testing.T) {
 	do(http.MethodHead, route+"unavailable.jar", http.StatusTooManyRequests)
 	do(http.MethodHead, "/repository/other/object.jar", http.StatusOK)
 	text := do(http.MethodGet, "/metrics", http.StatusOK).Body.String()
+	if strings.Contains(text, instanceID) {
+		t.Fatal("the cache instance ID appeared in metrics")
+	}
 	for _, want := range []string{
 		`maven_proxy_upstream_responses_total{code="429",upstream="host:` + hostOf(up) + `",origin="` + mirror + `"} 1`,
 		`maven_proxy_upstream_responses_total{code="302",upstream="host:` + hostOf(up) + `",origin="` + up + `"} 1`,

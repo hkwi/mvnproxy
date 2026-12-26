@@ -14,28 +14,23 @@ import (
 )
 
 type hostConfig struct {
-	SameAs                       string            `json:"same_as,omitempty"`
-	Mirrors                      []string          `json:"mirrors,omitempty"`
-	Mounts                       map[string]string `json:"mounts,omitempty"`
-	MavenPaths                   []string          `json:"maven_paths,omitempty"`
-	RedirectOrigins              []string          `json:"redirect_origins,omitempty"`
-	CAFile                       string            `json:"ca_file,omitempty"`
-	Proxies                      []string          `json:"proxies,omitempty"`
-	ImmutableReleases            bool              `json:"immutable_releases,omitempty"`
-	Concurrency                  int               `json:"concurrency,omitempty"`
-	Username                     string            `json:"username,omitempty"`
-	PasswordEnv                  string            `json:"password_env,omitempty"`
-	BearerTokenEnv               string            `json:"bearer_token_env,omitempty"`
-	Include                      []string          `json:"include,omitempty"`
-	Exclude                      []string          `json:"exclude,omitempty"`
-	KnownAbsent                  []string          `json:"known_absent,omitempty"`
-	ReleaseTTL                   *duration         `json:"release_ttl,omitempty"`
-	MetadataTTL                  *duration         `json:"metadata_ttl,omitempty"`
-	SnapshotTTL                  *duration         `json:"snapshot_ttl,omitempty"`
-	StaleIfError                 *duration         `json:"stale_if_error,omitempty"`
-	NegativeTTL                  *duration         `json:"negative_ttl,omitempty"`
-	ReleaseNegativeTTL           *duration         `json:"release_negative_ttl,omitempty"`
-	UnverifiedReleaseNegativeTTL *duration         `json:"unverified_release_negative_ttl,omitempty"`
+	SameAs            string             `json:"same_as,omitempty"`
+	InstanceID        string             `json:"instance_id,omitempty"`
+	Mirrors           []string           `json:"mirrors,omitempty"`
+	Mounts            map[string]string  `json:"mounts,omitempty"`
+	MavenPaths        []string           `json:"maven_paths,omitempty"`
+	RedirectOrigins   []string           `json:"redirect_origins,omitempty"`
+	CAFile            string             `json:"ca_file,omitempty"`
+	Proxies           []string           `json:"proxies,omitempty"`
+	ImmutableReleases bool               `json:"immutable_releases,omitempty"`
+	Concurrency       int                `json:"concurrency,omitempty"`
+	BearerTokenEnv    string             `json:"bearer_token_env,omitempty"`
+	Include           []string           `json:"include,omitempty"`
+	Exclude           []string           `json:"exclude,omitempty"`
+	KnownAbsent       []string           `json:"known_absent,omitempty"`
+	NormalCache       *normalCacheConfig `json:"normal_cache,omitempty"`
+	EagerCache        *eagerCacheConfig  `json:"eager_cache,omitempty"`
+	StaleIfError      *duration          `json:"stale_if_error,omitempty"`
 }
 
 const (
@@ -174,22 +169,56 @@ type originRouting struct {
 	mounts    clientMounts
 }
 
+type originIdentity struct {
+	cacheKey, sourceID, authorityID string
+}
+
+func identifyOrigin(anchor, instanceID string) originIdentity {
+	if instanceID != "" {
+		key := digest("origin-instance-v1\x00" + instanceID)
+		return originIdentity{
+			cacheKey: key, sourceID: "instance-" + key,
+			authorityID: digest("origin-authority-v1\x00" + key),
+		}
+	}
+	return originIdentity{
+		cacheKey: digest("host-v1\x00" + anchor), sourceID: "host-" + digest(anchor),
+		authorityID: digest(httpsHost(anchor).String()),
+	}
+}
+
 func compileOrigins(c serverConfig, hosts map[string]*hostConfig) (originRouting, error) {
 	roots, err := hostRoots(hosts)
 	if err != nil {
 		return originRouting{}, err
 	}
 	routes := originRouting{names: make(originNames, len(roots))}
+	anchors := make(map[string]string)
 	for name, root := range roots {
-		if name != root {
-			continue
+		if anchor := anchors[root]; anchor == "" || name < anchor {
+			anchors[root] = name
 		}
-		r, err := buildOrigin(c, name, *hosts[name], roots)
+	}
+	instanceIDs := make(map[string]string)
+	for root, anchor := range anchors {
+		options := *hosts[root]
+		if id := options.InstanceID; id != "" {
+			if !dnsLabel.MatchString(id) {
+				return originRouting{}, fmt.Errorf("origin %q: instance_id %q must be a lowercase DNS label", root, id)
+			}
+			if other, exists := instanceIDs[id]; exists {
+				return originRouting{}, fmt.Errorf("origins %q and %q have duplicate instance_id %q; use same_as to share an instance", other, root, id)
+			}
+			instanceIDs[id] = root
+		}
+		identity := identifyOrigin(anchor, options.InstanceID)
+		r, err := buildOrigin(c, root, options, roots, identity)
 		if err != nil {
-			return originRouting{}, fmt.Errorf("origin %q: %w", name, err)
+			return originRouting{}, fmt.Errorf("origin %q: %w", root, err)
 		}
+		r.metricName = "host:" + anchor
 		routes.instances = append(routes.instances, r)
-		routes.names[origin(httpsHost(name))] = originHost{name: name, resolver: r}
+		routes.names[origin(httpsHost(root))] = originHost{name: root, resolver: r}
 	}
 	seen := make(map[string]bool)
 	for name, root := range roots {
@@ -232,7 +261,7 @@ func compileOrigins(c serverConfig, hosts map[string]*hostConfig) (originRouting
 }
 
 func reservedMount(first string) bool {
-	return first == "admin" || first == "healthz" || first == "metrics"
+	return first == eagerChecksName || first == "healthz" || first == "metrics"
 }
 
 func (h hostConfig) mavenPrefixes() ([]string, error) {

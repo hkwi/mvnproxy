@@ -77,11 +77,18 @@ func TestBuiltinCentralWithoutConfig(t *testing.T) {
 	if c, err := loadConfig("", ""); err != nil || c.Listen != "127.0.0.1:8081" || len(c.hosts) != 2 {
 		t.Fatalf("implicit server config: listen=%q repos=%v err=%v", c.Listen, c.hosts, err)
 	}
+	origins := writeTestConfig(t, `{"extra.invalid":{}}`)
+	if c, err := loadConfig("", origins); err != nil || c.Listen != "127.0.0.1:8081" || c.hosts["extra.invalid"] == nil {
+		t.Fatalf("implicit server config with origins: listen=%q hosts=%v err=%v", c.Listen, c.hosts, err)
+	}
 	if err := os.WriteFile("config.json", []byte(`{"unknown":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := loadConfig("", ""); err == nil {
 		t.Fatal("invalid implicit config was ignored")
+	}
+	if _, err := loadConfig("", origins); err == nil {
+		t.Fatal("adding an origins file hid an invalid server config")
 	}
 }
 
@@ -136,7 +143,11 @@ func TestOldRepositorySettingsAreRejected(t *testing.T) {
 
 func TestPoliciesBelongToTheSharedInstance(t *testing.T) {
 	c, err := loadConfig("", writeTestConfig(t, `{
-		"origin.invalid":{"concurrency":3,"metadata_ttl":"0s","negative_ttl":"2h"},
+		"origin.invalid":{
+            "concurrency":3,
+            "normal_cache":{"metadata_ttl":"36h","negative_ttl":"72h"},
+            "eager_cache":{"metadata_ttl":"2m"}
+        },
 		"alias.invalid":{"same_as":"origin.invalid"}
 	}`))
 	if err != nil {
@@ -151,7 +162,8 @@ func TestPoliciesBelongToTheSharedInstance(t *testing.T) {
 	if !ok || target.name != "alias.invalid" || r != p.hostNames.forHost("origin.invalid").resolver || len(p.instances) != 2 {
 		t.Fatalf("host names did not share an instance: %+v", target)
 	}
-	if r.metadataTTL != 0 || r.negative.ordinary != 2*time.Hour || cap(r.gate.slots) != 3 {
+	if r.normalCache.metadata != 36*time.Hour || r.normalCache.negative.ordinary != 72*time.Hour ||
+		r.eagerCache.metadata != 2*time.Minute || cap(r.gate.slots) != 3 {
 		t.Fatalf("origin policies were not applied: %+v", r)
 	}
 	if cap(p.hostNames.forHost(centralHost).resolver.gate.slots) != c.OriginConcurrent {

@@ -30,8 +30,6 @@ func (d *duration) UnmarshalJSON(b []byte) error {
 type serverConfig struct {
 	Listen           string   `json:"listen"`
 	CacheDir         string   `json:"cache_dir"`
-	ClientTokenEnv   string   `json:"client_token_env"`
-	AdminTokenEnv    string   `json:"admin_token_env,omitempty"`
 	MaxCacheBytes    int64    `json:"max_cache_bytes"`
 	MaxObjectBytes   int64    `json:"max_object_bytes"`
 	MaxEntries       int      `json:"max_entries"`
@@ -74,6 +72,18 @@ func defaultServerConfig() serverConfig {
 	}
 }
 
+func decodeOne(r io.Reader, dest any) error {
+	d := json.NewDecoder(r)
+	d.DisallowUnknownFields()
+	if err := d.Decode(dest); err != nil {
+		return err
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return errors.New("unexpected data after JSON value")
+	}
+	return nil
+}
+
 func decodeConfig(r io.Reader) (serverConfig, error) {
 	c := defaultServerConfig()
 	err := decodeOne(r, &c)
@@ -98,21 +108,21 @@ func (c serverConfig) validate() error {
 	return nil
 }
 
-func secret(name string) (string, error) {
+func secretEnv(option, name string) (string, error) {
 	if name == "" {
 		return "", nil
 	}
 	v, ok := os.LookupEnv(name)
 	if !ok || v == "" || strings.ContainsAny(v, "\r\n") {
-		return "", fmt.Errorf("invalid or unset secret environment variable %q", name)
+		return "", fmt.Errorf("%s: secret environment variable %q is unset, empty or contains a line break", option, name)
 	}
 	return v, nil
 }
 
 func parseRedirectOrigin(s string) (*url.URL, error) {
 	u, err := url.Parse(s)
-	if err != nil || !httpURL(u) || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return nil, errors.New("expected HTTP(S) URL without credentials, query or fragment")
+	if err != nil || !httpURL(u) || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("expected HTTPS URL without credentials, query or fragment")
 	}
 	if u.Path != "" && u.Path != "/" {
 		return nil, errors.New("redirect origin must not have a path")

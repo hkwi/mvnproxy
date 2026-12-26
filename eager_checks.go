@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,7 +15,8 @@ import (
 )
 
 const (
-	eagerChecksPath = "/admin/eager-checks"
+	eagerChecksName = "eager-checks"
+	eagerChecksPath = "/" + eagerChecksName
 	maxEagerChecks  = 4096
 )
 
@@ -144,30 +144,8 @@ func (reg *eagerCheckRegistry) change(r eagerCheck, add bool) error {
 	return nil
 }
 
-func decodeOne(r io.Reader, dest any) error {
-	d := json.NewDecoder(r)
-	d.DisallowUnknownFields()
-	if err := d.Decode(dest); err != nil {
-		return err
-	}
-	if err := d.Decode(new(any)); err != io.EOF {
-		return errors.New("unexpected data after JSON value")
-	}
-	return nil
-}
-
 func (p *proxy) serveEagerChecks(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if p.adminToken == "" {
-		writeFailure(w, failure{status: http.StatusNotFound})
-		return
-	}
-	token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
-	if !ok || subtle.ConstantTimeCompare([]byte(p.adminToken), []byte(token)) != 1 {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="maven-cache-admin"`)
-		writeFailure(w, failure{status: http.StatusUnauthorized})
-		return
-	}
 	switch req.Method {
 	case http.MethodGet:
 		w.Header().Set("Content-Type", "application/json")

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"io"
 	"log/slog"
@@ -32,17 +31,6 @@ func (r *originResolver) accepts(cached record) bool {
 	return cached.Source == r.sourceID && r.hasEndpoint(cached.Endpoint)
 }
 
-func (r *originResolver) lifetime(p string) time.Duration {
-	switch r.mavenPath(p).kind {
-	case mavenMetadata:
-		return r.metadataTTL
-	case mavenSnapshot:
-		return r.snapshotTTL
-	default:
-		return r.releaseTTL
-	}
-}
-
 func (r *originResolver) mavenPath(object string) mavenPath {
 	for _, prefix := range r.mavenPaths {
 		if relative, ok := strings.CutPrefix(object, prefix); ok {
@@ -59,8 +47,6 @@ type proxy struct {
 	*upstreamClient
 	ctx          context.Context
 	cache        *diskCache
-	token        string
-	adminToken   string
 	eagerChecks  *eagerCheckRegistry
 	instances    []*originResolver
 	clientMounts clientMounts
@@ -75,21 +61,13 @@ func newProxy(ctx context.Context, c config, logger *slog.Logger) (*proxy, error
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
-	token, err := secret(c.ClientTokenEnv)
-	if err != nil {
-		return nil, err
-	}
-	adminToken, err := secret(c.AdminTokenEnv)
-	if err != nil {
-		return nil, err
-	}
 	routes, err := compileOrigins(c.serverConfig, c.hosts)
 	if err != nil {
 		return nil, err
 	}
 	p := &proxy{
 		serverConfig: c.serverConfig,
-		ctx:          ctx, token: token, adminToken: adminToken, instances: routes.instances,
+		ctx:          ctx, instances: routes.instances,
 		fills: make(map[string]*fill), clientMounts: routes.mounts,
 		upstreamClient: &upstreamClient{
 			queueTimeout: time.Duration(c.QueueTimeout), defaultCooldown: time.Duration(c.DefaultCooldown),
@@ -170,14 +148,6 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		return
-	}
-	if p.token != "" {
-		token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
-		if !ok || subtle.ConstantTimeCompare([]byte(p.token), []byte(token)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="maven-cache-proxy"`)
-			writeFailure(w, failure{status: http.StatusUnauthorized})
-			return
-		}
 	}
 	if req.URL.Path == "/metrics" {
 		if req.Method == http.MethodGet {
@@ -268,17 +238,21 @@ func (p *proxy) usePositive(r *originResolver, object string, cached record) boo
 	if m.kind == mavenRelease && r.immutable && !hasDirective(cached.CacheControl, "no-cache") {
 		return true
 	}
-	if m.mutable() && cached.Endpoint != r.authority.id && p.eagerChecks.matches(m) {
+	eager := m.mutable() && p.eagerChecks.matches(m)
+	if eager && cached.Endpoint != r.authority.id {
 		return false
 	}
-	return isFresh(cached, r.lifetime(object))
+	return isFresh(cached, r.lifetime(m, eager))
 }
 
 func mayServeStale(entry diskEntry, r *originResolver, object string, fail failure) bool {
-	return entry.file != nil && r.staleIfError > 0 &&
-		!hasDirective(entry.meta.CacheControl, "no-cache", "must-revalidate", "proxy-revalidate") &&
-		(fail.status == http.StatusTooManyRequests || fail.status >= 500) &&
-		time.Since(entry.meta.StoredAt)-r.lifetime(object) <= r.staleIfError
+	if entry.file == nil || r.staleIfError <= 0 ||
+		hasDirective(entry.meta.CacheControl, "no-cache", "must-revalidate", "proxy-revalidate") ||
+		(fail.status != http.StatusTooManyRequests && fail.status < 500) {
+		return false
+	}
+	m := r.mavenPath(object)
+	return time.Since(entry.meta.StoredAt)-r.lifetime(m, false) <= r.staleIfError
 }
 
 func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, host originHost, object string) {
@@ -361,7 +335,8 @@ func (p *proxy) resolve(ctx context.Context, host originHost, object, method str
 		miss = absence{}
 	}
 	freshMiss := now.Before(miss.Until)
-	originOnly := !miss.Until.IsZero() && (!freshMiss || registered && miss.Endpoint != u.authority.id) ||
+	eagerCheckDue := registered && (miss.Endpoint != u.authority.id || !now.Before(miss.CheckedAt.Add(u.eagerCache.negative)))
+	originOnly := !miss.Until.IsZero() && (!freshMiss || eagerCheckDue) ||
 		old != nil && m.mutable()
 	if freshMiss && !originOnly {
 		p.metrics.negativeHits.Add(1)

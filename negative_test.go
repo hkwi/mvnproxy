@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -151,9 +152,9 @@ func TestOrdinaryMissesDoNotDisplaceDurableMisses(t *testing.T) {
 	}
 	now := time.Now()
 	release, short1, short2 := digest("release"), digest("short1"), digest("short2")
-	n.add(release, now.Add(48*time.Hour), true)
-	n.add(short1, now.Add(5*time.Minute), false)
-	n.add(short2, now.Add(5*time.Minute), false)
+	n.store(release, absence{Until: now.Add(48 * time.Hour), Endpoint: "test-origin"}, true)
+	n.store(short1, absence{Until: now.Add(5 * time.Minute), Endpoint: "test-origin"}, false)
+	n.store(short2, absence{Until: now.Add(5 * time.Minute), Endpoint: "test-origin"}, false)
 	if n.contains(short1, now) || !n.contains(short2, now) || !n.contains(release, now) {
 		t.Fatal("unexpected eviction")
 	}
@@ -185,11 +186,42 @@ func TestCapacityReclaimsExpiredDurableRecords(t *testing.T) {
 	}
 	now := time.Now()
 	release, short := digest("release"), digest("short")
-	n.add(release, now.Add(-time.Hour), true)
-	n.add(short, now.Add(5*time.Minute), false)
+	n.store(release, absence{Until: now.Add(-time.Hour), Endpoint: "test-origin"}, true)
+	n.store(short, absence{Until: now.Add(5 * time.Minute), Endpoint: "test-origin"}, false)
 	if !n.contains(short, now) || n.contains(release, now) ||
 		m.negativeExpired.Load() != 1 || m.negativeEvicted.Load() != 0 {
 		t.Fatal("expired record was not reclaimed before eviction")
+	}
+}
+
+func TestNegativeCacheDiscardsRecordsWithoutProvenance(t *testing.T) {
+	c := defaultServerConfig()
+	c.CacheDir = t.TempDir()
+	n := filepath.Join(c.CacheDir, "negative")
+	if err := os.Mkdir(n, 0700); err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	legacy := []string{until, `{"until":"` + until + `"}`}
+	var files []string
+	for _, contents := range legacy {
+		file := filepath.Join(n, digest(contents))
+		if err := os.WriteFile(file, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+	}
+	cache, err := openNegativeCache(c, c.CacheDir, slog.New(slog.NewTextHandler(io.Discard, nil)), &metrics{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cache.items) != 0 {
+		t.Fatal("a record without provenance occupied negative cache capacity")
+	}
+	for _, file := range files {
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatalf("record was not removed: %s: %v", file, err)
+		}
 	}
 }
 
@@ -224,12 +256,11 @@ func TestFreshVersionIndexIsReleaseEvidence(t *testing.T) {
 			t.Fatal("expected one persisted release miss")
 		}
 	})
-	t.Run("always revalidated metadata is not evidence", func(t *testing.T) {
-		c := testConfig(t, up)
-		immediate := duration(0)
-		c.hosts[hostOf(up)].MetadataTTL = &immediate
-		p, base, client := launch(t, c)
+	t.Run("expired metadata is not evidence", func(t *testing.T) {
+		p, base, client := launch(t, testConfig(t, up))
 		body(t, request(t, client, "GET", base+route+index, nil), 200)
+		r := p.hostNames.forHost(hostOf(up)).resolver
+		setCachedObjectAge(t, p, r.objectKey(index), 25*time.Hour)
 		body(t, request(t, client, "GET", base+route+listed, nil), 404)
 		if p.metrics.negativeDurable.Load() != 0 {
 			t.Fatal("stale metadata was taken as release evidence")
@@ -251,7 +282,7 @@ func TestOptionalPolicyForUnverifiedReleases(t *testing.T) {
 		{"zero disables only unverified release misses", 0, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := testConfig(t, up, hostConfig{UnverifiedReleaseNegativeTTL: &tc.ttl})
+			c := testConfig(t, up, hostConfig{NormalCache: &normalCacheConfig{UnverifiedReleaseNegativeTTL: &tc.ttl}})
 			p, base, client := launch(t, c)
 			for _, v := range []string{release, snapshot, metadata} {
 				body(t, request(t, client, "GET", base+route+v, nil), 404)

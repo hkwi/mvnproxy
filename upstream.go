@@ -26,19 +26,15 @@ type originResolver struct {
 	sourceID     string
 	metricName   string
 	mavenPaths   []string
-	releaseTTL   time.Duration
-	metadataTTL  time.Duration
-	snapshotTTL  time.Duration
+	normalCache  normalCachePolicy
+	eagerCache   eagerCachePolicy
 	staleIfError time.Duration
 	immutable    bool
-	negative     negativePolicy
 
 	authority  sourceState
 	mirrors    []sourceEndpoint
 	allowed    map[string]bool
 	transports []*http.Transport
-	user       string
-	password   string
 	bearer     string
 	include    []*regexp.Regexp
 	exclude    []*regexp.Regexp
@@ -77,17 +73,20 @@ func (s sourceEndpoint) objectURL(path string) url.URL {
 	return url.URL{Scheme: "https", Host: s.name, Path: "/" + path}
 }
 
-func buildOrigin(c serverConfig, host string, options hostConfig, roots map[string]string) (*originResolver, error) {
+func buildOrigin(c serverConfig, host string, options hostConfig, roots map[string]string, identity originIdentity) (*originResolver, error) {
+	normal, err := options.NormalCache.compile()
+	if err != nil {
+		return nil, err
+	}
 	paths, err := options.mavenPrefixes()
 	if err != nil {
 		return nil, err
 	}
 	u := &originResolver{
-		cacheKey: digest("host-v1\x00" + host), sourceID: "host-" + digest(host), metricName: "host:" + host,
-		mavenPaths: paths, immutable: options.ImmutableReleases, negative: newNegativePolicy(options),
-		releaseTTL: ttl(options.ReleaseTTL, 7*24*time.Hour), metadataTTL: ttl(options.MetadataTTL, 5*time.Minute),
-		snapshotTTL: ttl(options.SnapshotTTL, time.Minute), staleIfError: ttl(options.StaleIfError, 24*time.Hour),
-		user: options.Username, allowed: make(map[string]bool),
+		cacheKey: identity.cacheKey, sourceID: identity.sourceID,
+		mavenPaths: paths, immutable: options.ImmutableReleases,
+		normalCache: normal, eagerCache: options.EagerCache.compile(), staleIfError: ttl(options.StaleIfError, 24*time.Hour),
+		allowed: make(map[string]bool),
 	}
 	limit := options.Concurrency
 	if limit < 0 {
@@ -97,17 +96,10 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 		limit = c.OriginConcurrent
 	}
 	u.gate = newGate(limit)
-	if (options.Username == "") != (options.PasswordEnv == "") || options.BearerTokenEnv != "" && options.Username != "" ||
-		strings.ContainsAny(options.Username, ":\r\n") {
-		return nil, errors.New("configure either username/password_env or bearer_token_env")
-	}
-	if u.password, err = secret(options.PasswordEnv); err != nil {
+	if u.bearer, err = secretEnv("bearer_token_env", options.BearerTokenEnv); err != nil {
 		return nil, err
 	}
-	if u.bearer, err = secret(options.BearerTokenEnv); err != nil {
-		return nil, err
-	}
-	u.authority = sourceState{id: digest(httpsHost(host).String()), cooldown: &cooldown{}}
+	u.authority = sourceState{id: identity.authorityID, cooldown: &cooldown{}}
 	seen := make(map[string]bool)
 	for _, mirror := range options.Mirrors {
 		if !validHostKey(mirror) || seen[mirror] || roots[mirror] == host {
@@ -171,7 +163,7 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 				if k == "" {
 					return nil, errors.New("empty proxy environment variable name")
 				}
-				p, err = secret(k)
+				p, err = secretEnv("proxies", k)
 				if err != nil {
 					return nil, err
 				}
@@ -336,28 +328,36 @@ func (s *upstreamClient) endpoint(ctx context.Context, host originHost, source s
 			resp.Body.Close()
 			if err != nil || hops == budget || !httpURL(next) || next.User != nil ||
 				target.Scheme == "https" && next.Scheme != "https" {
-				s.log.Warn("redirect refused", "upstream", u.sourceID, "origin", dest, "hops", hops)
+				s.log.Warn("redirect refused", "upstream", u.metricName, "origin", dest, "status", resp.StatusCode, "hops", hops+1)
 				return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 			}
+			to := origin(next)
+			fields := []any{"upstream", u.metricName, "from_origin", dest, "origin", to, "status", resp.StatusCode, "hops", hops + 1}
 			if route, matched := s.hostNames.redirect(next); matched {
 				if route == nil {
-					s.log.Warn("redirect URL refused by origin resolver", "upstream", u.sourceID, "origin", origin(next))
+					s.log.Warn("redirect URL refused by origin resolver", fields...)
 					return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 				}
 				if route.host.resolver != u || route.path != path {
+					if dest != to {
+						s.log.Info("upstream redirect accepted", append(fields, "route", "registered")...)
+					}
 					route.hops = hops + 1
 					s.metrics.redirects.Add(1)
 					s.metrics.routedRedirects.Add(1)
 					return upstreamResult{redirect: route}
 				}
 				if current := s.hostNames[dest]; current.resolver == u && current.name != route.host.name {
-					s.log.Warn("redirect to alias for the same cached object refused", "upstream", u.sourceID, "origin", origin(next))
+					s.log.Warn("redirect to alias for the same cached object refused", fields...)
 					return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 				}
 			}
-			if !u.allowed[origin(next)] {
-				s.log.Warn("redirect origin is not allowed", "upstream", u.sourceID, "origin", origin(next))
+			if !u.allowed[to] {
+				s.log.Warn("redirect origin is not allowed", fields...)
 				return upstreamResult{failure: failure{status: http.StatusBadGateway}}
+			}
+			if dest != to {
+				s.log.Info("upstream redirect accepted", append(fields, "route", "direct")...)
 			}
 			next.Fragment = ""
 			target = *next
@@ -410,12 +410,8 @@ func (s *upstreamClient) request(ctx context.Context, u *originResolver, source 
 		}
 		req.Header.Set("User-Agent", "maven-cache-proxy/1")
 		req.Header.Set("Accept-Encoding", "identity")
-		if dest == credentialOrigin {
-			if u.bearer != "" {
-				req.Header.Set("Authorization", "Bearer "+u.bearer)
-			} else if u.user != "" {
-				req.SetBasicAuth(u.user, u.password)
-			}
+		if u.bearer != "" && dest == credentialOrigin {
+			req.Header.Set("Authorization", "Bearer "+u.bearer)
 		}
 		if old != nil && old.Source == u.sourceID && old.Target == key {
 			if old.ETag != "" {

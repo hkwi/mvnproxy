@@ -36,9 +36,10 @@ not for the Nexus UI, API, or on-disk data format.
   downloaded, and concurrent requests for the same file share that transfer.
   Interrupted downloads do not become cache entries.
 - **Cache policy based on what changes.** Cached Central releases do not
-  expire on a timer, subject to upstream cache directives. Expired Central
-  metadata, snapshots, and misses are rechecked at the origin only on demand.
-  Operators can opt selected artifacts into earlier origin checks.
+  expire on a timer, subject to upstream cache directives. Metadata and
+  snapshots have a 24-hour default TTL. Expired Central metadata, snapshots,
+  and misses are rechecked at the origin only on demand. Operators can opt
+  selected artifacts into earlier origin checks.
 
 ## Run the OCI image
 
@@ -100,9 +101,18 @@ path. With `same_as`, both hostnames share settings, counters, and cache.
 An origin fetch still uses the hostname in the route, including the hostname
 associated with a custom mount or a redirect destination.
 
+By default, a shared instance's cache identity is based on the
+lexicographically first hostname, regardless of where the settings are
+defined. To keep the cache while renaming hosts or changing the set of
+names, set a unique `instance_id` (a lowercase DNS label) on the shared
+settings and keep it unchanged. Adding or changing the ID starts a new
+cache namespace but does not affect metric labels.
+
 Use `-config` with [config.example.json](config.example.json) as a starting
-point for server-wide options. `origin_concurrency` defaults to 16 in-flight
-HTTP requests per destination and is also the default per-upstream limit.
+point for server-wide options. Without `-config`, `config.json` is read if
+present, whether or not `-origins` is supplied. `origin_concurrency` defaults
+to 16 in-flight HTTP requests per destination and is also the default
+per-upstream limit.
 `origin_tcp_connections` independently defaults to 2 connections per
 destination per transport (one transport per upstream and egress setting).
 HTTP/2 can multiplex requests over those connections; HTTP/1.1 is limited
@@ -115,22 +125,40 @@ to validate options without starting a listener. Define origins only in
 `upstreams` or `repositories` are rejected. Register origins by hostname and
 use `mounts` for any client paths you want to keep.
 
+For every supported key, see [config.full.example.json](config.full.example.json)
+and [origins.full.example.json](origins.full.example.json). The full examples
+show optional token settings; they are a reference, not a configuration to
+deploy as-is.
+
+### Private origins
+
+If a private origin expects a Bearer token, set `bearer_token_env` on that
+origin to the name of the environment variable containing the token. mvnproxy
+does not forward it to mirrors or cross-origin redirect destinations.
+
+To validate the full examples without starting a listener or contacting an
+origin, supply a dummy token:
+
+```sh
+MVNPROXY_EXAMPLE_ORIGIN_BEARER_TOKEN=example-bearer \
+mvnproxy -check-config -config config.full.example.json -origins origins.full.example.json
+```
+
 ## Operate the cache
 
-- Keep the service bound to localhost unless you intend to expose it.
-  For remote clients, run behind a TLS reverse proxy. Set `client_token_env`
-  to the name of a secret environment variable for bearer authentication.
-  `GET /healthz` is unauthenticated; `/metrics` uses download authentication.
+- mvnproxy does not authenticate clients. Keep it bound to localhost, or
+  enforce access controls at a reverse proxy when exposing it to remote clients.
 - When an origin enters cooldown, the warning `upstream circuit breaker opened`
   records the origin and `resume_at` deadline, even when a fallback succeeds.
   `maven_proxy_upstream_responses_total{code,upstream,origin}` counts actual
   upstream responses, including redirect hops, but not requests skipped
   during cooldown. Hostnames sharing an instance use the same `upstream`
-  label. `origin` identifies the mirror or hostname actually contacted.
+  label, based on the lexicographically first hostname in the group.
+  `origin` identifies the mirror or hostname actually contacted.
 - For comparison with Nexus Community Edition's Usage Center,
   `maven_proxy_repository_requests_24h` counts client requests to repository
   mounts, including cache hits and failed requests but excluding health,
-  metrics, and admin endpoints. The rolling window uses minute buckets and
+  metrics, and user request endpoints. The rolling window uses minute buckets and
   resets on restart. With Prometheus history, use
   `increase(maven_proxy_repository_requests_total[24h])` across restarts.
   `maven_proxy_cached_components` counts distinct Maven versions by repository
@@ -139,37 +167,54 @@ use `mounts` for any client paths you want to keep.
   metric was added have no component identity until rewritten and are
   reported in `maven_proxy_cached_unclassified_objects`. Neither metric
   imposes a usage limit.
-- A missing file in a known published release is cached for 48 hours by
-  default. The proxy requires evidence from the same upstream: a cached POM
-  or a fresh version index listing the release. Other misses are cached
-  for 5 minutes. This can delay discovery of a just-published release.
-- Set `release_negative_ttl`, `unverified_release_negative_ttl`, and
-  `negative_ttl` on an origin to tune these policies. `known_absent` skips
-  operator-defined path patterns. Use `include` and `exclude` to keep private
-  coordinates off public sources.
+- `known_absent` skips operator-defined path patterns. Use `include` and
+  `exclude` to keep private coordinates off public sources.
 - Redirects to registered hostnames use their own cache and mirrors. Other
-  destinations need to be allowed. Upstream credentials are only sent on
-  requests to the selected origin hostname, not to mirrors or cross-origin
-  redirect destinations. Outbound connections are direct unless `proxies` is set.
+  HTTPS destinations need to be listed in `redirect_origins`. Cross-origin
+  redirect decisions are logged without paths or query strings.
 - Use one cache directory per process. The disk cache evicts old entries by
   write time as it reaches its size or entry limit. Budget extra disk space
   for incomplete downloads (up to `max_fills × max_object_bytes`).
 
+### Normal and eager cache policies
+
+Set `normal_cache` and `eager_cache` on an origin in the `-origins` file.
+Their TTLs govern on-demand checks, not scheduled polling or disk retention.
+
+| Cached result | `normal_cache` default | `eager_cache` default after origin confirmation |
+| --- | --- | --- |
+| Metadata | `metadata_ttl`: `24h` | `metadata_ttl`: `5m` |
+| Snapshot | `snapshot_ttl`: `24h` | `snapshot_ttl`: `1m` |
+| Release hit | `release_ttl`: `168h` unless immutable | Same as normal |
+| Miss | `negative_ttl`: `24h` | `negative_ttl`: `5m` |
+| Miss in a known published release | `release_negative_ttl`: `48h` | `negative_ttl`: `5m` |
+
+Normal TTLs must be at least `24h`. A cached POM or a fresh version index
+listing the release qualifies a miss for the persistent release TTL.
+Set `unverified_release_negative_ttl` to persist release misses without that
+evidence. `0s` disables the special policy for published releases (falling
+back to ordinary caching) or disables caching unverified release misses when
+explicitly set for that class. Eager TTLs can be shorter, including `0s`
+(check on the next request), but never delay a check past normal expiry.
+
 ### Earlier origin checks
 
-Set `admin_token_env` to the name of a dedicated bearer-token environment
-variable to enable `/admin/eager-checks`. GET lists registrations; PUT
-adds one and DELETE removes one, both using the same JSON body:
+Clients can request earlier origin checks at `/eager-checks`.
+Registrations are shared by all clients; restrict this endpoint at your
+reverse proxy if only some clients should change them.
+
+GET lists registrations; PUT adds one and DELETE removes one, both using
+the same JSON body:
 
 ```json
 {"group_id":"org.example","artifact_id":"widget"}
 ```
 
 Omit `group_id` to match the artifact ID in any group. Registrations apply
-across repositories. A mirror-derived mutable response or miss can be
-checked against the configured origin before expiry; fixed-release hits
-and still-fresh origin-confirmed results are unaffected. Registration does
-not trigger a fetch on its own.
+across repositories. With a registration, the next request checks a
+mirror-derived metadata hit, snapshot hit, or miss against the origin.
+Origin-confirmed results reuse the eager TTL; release hits keep the normal
+policy. Adding or removing a registration does not itself trigger a fetch.
 
 Keep `cache_dir` on writable persistent storage to retain registrations in
 `eager-checks.json`.

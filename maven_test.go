@@ -6,7 +6,7 @@ import (
 )
 
 func TestMavenPathClasses(t *testing.T) {
-	r := originResolver{releaseTTL: time.Hour, metadataTTL: time.Minute, snapshotTTL: time.Second}
+	r := originResolver{normalCache: normalCachePolicy{release: time.Hour, metadata: time.Minute, snapshot: time.Second}}
 	for _, tc := range []struct {
 		path string
 		kind mavenPathKind
@@ -25,7 +25,7 @@ func TestMavenPathClasses(t *testing.T) {
 		if got := classifyMavenPath(tc.path).kind; got != tc.kind {
 			t.Errorf("%s: kind %d, want %d", tc.path, got, tc.kind)
 		}
-		if got := r.lifetime(tc.path); got != tc.ttl {
+		if got := r.lifetime(r.mavenPath(tc.path), false); got != tc.ttl {
 			t.Errorf("%s: TTL %s, want %s", tc.path, got, tc.ttl)
 		}
 	}
