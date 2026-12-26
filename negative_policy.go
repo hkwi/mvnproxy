@@ -25,11 +25,8 @@ func (u *originResolver) negativeKey(object string) string {
 	return digest(u.cacheKey + "\x00" + object)
 }
 
-func (p *proxy) rememberMiss(r *originResolver, object, key, endpoint string) {
+func (p *proxy) negativeLifetime(r *originResolver, object string) (time.Duration, bool) {
 	policy := r.normalCache.negative
-	if endpoint == "" || policy.ordinary <= 0 {
-		return
-	}
 	life, durable := policy.ordinary, false
 	if m := r.mavenPath(object); m.kind == mavenRelease && (policy.published > 0 || policy.unverifiedSet) {
 		if p.hasReleaseEvidence(r, m) {
@@ -40,14 +37,24 @@ func (p *proxy) rememberMiss(r *originResolver, object, key, endpoint string) {
 			life, durable = policy.unverified, true
 		}
 	}
-	if life <= 0 {
+	return life, durable
+}
+
+func (p *proxy) rememberMiss(r *originResolver, object, key string, result upstreamResult) {
+	if result.endpoint == "" || result.checkedAt.IsZero() {
 		return
 	}
-	if life > policy.ordinary {
+	life, durable := p.negativeLifetime(r, object)
+	until := result.checkedAt.Add(life)
+	if life <= 0 || !time.Now().Before(until) {
+		return
+	}
+	if life > r.normalCache.negative.ordinary {
 		p.metrics.negativeExtended.Add(1)
 	}
-	now := time.Now()
-	p.negative.store(key, absence{CheckedAt: now, Until: now.Add(life), Endpoint: endpoint}, durable)
+	p.negative.store(key, absence{
+		CheckedAt: result.checkedAt, Until: until, Endpoint: result.endpoint, Target: result.target,
+	}, durable)
 }
 
 func (p *proxy) hasReleaseEvidence(r *originResolver, m mavenPath) bool {

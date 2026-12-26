@@ -59,6 +59,7 @@ type proxy struct {
 	instances    []*originResolver
 	clientMounts clientMounts
 	negative     *negativeCache
+	sourcePeers  map[sourcePeerKey][]*originResolver
 	fillsMu      sync.Mutex
 	workers      sync.WaitGroup
 	activeFills  int
@@ -77,6 +78,7 @@ func newProxy(ctx context.Context, c config, logger *slog.Logger) (*proxy, error
 		serverConfig: c.serverConfig,
 		ctx:          ctx, instances: routes.instances,
 		fills: make(map[string]*fill), clientMounts: routes.mounts,
+		sourcePeers: indexSourcePeers(routes),
 		upstreamClient: &upstreamClient{
 			queueTimeout: time.Duration(c.QueueTimeout), defaultCooldown: time.Duration(c.DefaultCooldown),
 			destinations: make(map[string]*gate), hostNames: routes.names, log: logger, metrics: &metrics{},
@@ -247,12 +249,13 @@ func isFresh(r record, ttl time.Duration) bool {
 
 func (p *proxy) usePositive(r *originResolver, object string, cached record) bool {
 	m := r.mavenPath(object)
+	eager := m.mutable() && p.eagerChecks.matches(m)
+	return (!eager || cached.Endpoint == r.authority.id) && r.freshPositive(m, cached, eager)
+}
+
+func (r *originResolver) freshPositive(m mavenPath, cached record, eager bool) bool {
 	if m.kind == mavenRelease && r.immutable && !hasDirective(cached.CacheControl, "no-cache") {
 		return true
-	}
-	eager := m.mutable() && p.eagerChecks.matches(m)
-	if eager && cached.Endpoint != r.authority.id {
-		return false
 	}
 	return isFresh(cached, r.lifetime(m, eager))
 }
@@ -305,6 +308,12 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, host originH
 			budget -= next.hops
 			continue
 		}
+		if result.cached.file != nil {
+			p.metrics.hits.Add(1)
+			serveEntry(w, req, object, result.cached, "HIT")
+			result.cached.file.Close()
+			return
+		}
 		if result.response == nil {
 			p.replyFailure(w, result.failure)
 			return
@@ -354,14 +363,20 @@ func (p *proxy) resolve(ctx context.Context, host originHost, object, method str
 		p.metrics.negativeHits.Add(1)
 		return missResult
 	}
+	plan := sourcePlan{
+		originOnly: originOnly, verifyMirror: registered, mutable: m.mutable(),
+		reuseShared: old == nil && miss.Until.IsZero(),
+	}
 	if method == http.MethodHead {
 		old = nil
 	}
-	plan := sourcePlan{originOnly: originOnly, verifyMirror: registered, mutable: m.mutable()}
 	result := p.resolveUpstream(ctx, host, object, method, old, budget, plan)
 	if result.failure.status == http.StatusNotFound {
+		if result.cachedMiss {
+			p.metrics.negativeHits.Add(1)
+		}
 		if method == http.MethodGet {
-			p.rememberMiss(u, object, key, result.endpoint)
+			p.rememberMiss(u, object, key, result)
 		}
 	} else if result.failure.status != 0 && freshMiss && originOnly {
 		p.metrics.negativeHits.Add(1)
@@ -371,7 +386,7 @@ func (p *proxy) resolve(ctx context.Context, host originHost, object, method str
 }
 
 type sourcePlan struct {
-	originOnly, verifyMirror, mutable bool
+	originOnly, verifyMirror, mutable, reuseShared bool
 }
 
 func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, method string, old *record, budget int, plan sourcePlan) upstreamResult {
@@ -387,7 +402,14 @@ func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, me
 		if i < len(sources) {
 			source = sources[i]
 		}
-		result, stop := p.trySource(ctx, host, source, object, method, old, budget)
+		var result upstreamResult
+		var stop bool
+		if plan.reuseShared && ctx.Err() == nil {
+			result = p.reuseSource(u, source, object, plan.verifyMirror)
+		}
+		if result.endpoint == "" {
+			result, stop = p.trySource(ctx, host, source, object, method, old, budget)
+		}
 		if result.endpoint != "" {
 			if plan.verifyMirror && source.id != u.authority.id && result.endpoint != u.authority.id && result.redirect == nil &&
 				(plan.mutable || result.failure.status == http.StatusNotFound) {
@@ -395,6 +417,9 @@ func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, me
 				if check.endpoint != "" {
 					if result.response != nil {
 						result.response.Body.Close()
+					}
+					if result.cached.file != nil {
+						result.cached.file.Close()
 					}
 					result = check
 				}
@@ -432,7 +457,13 @@ func (p *proxy) trySource(ctx context.Context, host originHost, source sourceEnd
 		}
 	case http.StatusNotFound, http.StatusGone:
 		resp.Body.Close()
-		return upstreamResult{endpoint: result.endpoint, failure: failure{status: http.StatusNotFound}}, false
+		if !mayStore(resp.Header) || hasDirective(strings.Join(resp.Header.Values("Cache-Control"), ", "), "no-cache") {
+			result.target = ""
+		}
+		return upstreamResult{
+			endpoint: result.endpoint, target: result.target, checkedAt: time.Now(),
+			failure: failure{status: http.StatusNotFound},
+		}, false
 	}
 	resp.Body.Close()
 	p.log.Warn("upstream response refused", "upstream", u.sourceID, "status", resp.StatusCode)

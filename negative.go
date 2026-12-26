@@ -25,6 +25,7 @@ type absence struct {
 	CheckedAt time.Time `json:"checked_at"`
 	Until     time.Time `json:"until"`
 	Endpoint  string    `json:"endpoint"`
+	Target    string    `json:"target,omitempty"`
 }
 
 type negativeCache struct {
@@ -80,8 +81,9 @@ func readNegative(file string) (absence, error) {
 		return absence{}, err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 257))
-	if err != nil || len(b) == 0 || len(b) > 256 {
+	const maxNegativeRecordSize = 512
+	b, err := io.ReadAll(io.LimitReader(f, maxNegativeRecordSize+1))
+	if err != nil || len(b) == 0 || len(b) > maxNegativeRecordSize {
 		return absence{}, errors.New("invalid negative cache record")
 	}
 	var a absence
@@ -94,6 +96,15 @@ func readNegative(file string) (absence, error) {
 func (n *negativeCache) contains(key string, now time.Time) bool {
 	a := n.lookup(key, now, false)
 	return now.Before(a.Until)
+}
+
+func (n *negativeCache) peek(key string) absence {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if e := n.items[key]; e != nil {
+		return e.Value.(negativeEntry).absence
+	}
+	return absence{}
 }
 
 func (n *negativeCache) lookup(key string, now time.Time, retainExpired bool) absence {

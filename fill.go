@@ -72,10 +72,10 @@ func (f *fill) wake() {
 	f.changed = make(chan struct{})
 }
 
-func (f *fill) publish(file *os.File, r record) {
+func (f *fill) publish(file *os.File, r record, label string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.file, f.meta = file, r
+	f.file, f.meta, f.label = file, r, label
 	f.wake()
 }
 
@@ -162,7 +162,7 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, host originHost, object
 	if next := result.redirect; next != nil {
 		return p.fillRedirect(ctx, f, next, budget-next.hops)
 	}
-	if result.response == nil {
+	if result.response == nil && result.cached.file == nil {
 		if mayServeStale(old, r, object, result.failure) {
 			f.cached(old, "STALE")
 			old.file = nil
@@ -175,23 +175,35 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, host originHost, object
 		}
 		return result.failure
 	}
-	defer result.response.Body.Close()
-	meta := responseRecord(result)
-	cacheable := mayStore(result.response.Header)
-	reader := io.Reader(result.response.Body)
-	if result.response.StatusCode == http.StatusNotModified {
-		meta = old.meta
-		meta.StoredAt = time.Now()
-		meta.Endpoint = result.endpoint
-		for _, v := range []struct {
-			key string
-			dst *string
-		}{{"ETag", &meta.ETag}, {"Last-Modified", &meta.LastModified}, {"Cache-Control", &meta.CacheControl}} {
-			if s := smallHeader(result.response.Header.Get(v.key)); s != "" {
-				*v.dst = s
+	var meta record
+	var reader io.Reader
+	var cacheable bool
+	var label string
+	if shared := result.cached; shared.file != nil {
+		defer shared.file.Close()
+		meta = shared.meta
+		reader = io.NewSectionReader(shared.file, headerSize, meta.Length)
+		cacheable, label = true, "HIT"
+		p.metrics.hits.Add(1)
+	} else {
+		defer result.response.Body.Close()
+		meta = responseRecord(result)
+		cacheable = mayStore(result.response.Header)
+		reader = result.response.Body
+		if result.response.StatusCode == http.StatusNotModified {
+			meta = old.meta
+			meta.StoredAt = time.Now()
+			meta.Endpoint = result.endpoint
+			for _, v := range []struct {
+				key string
+				dst *string
+			}{{"ETag", &meta.ETag}, {"Last-Modified", &meta.LastModified}, {"Cache-Control", &meta.CacheControl}} {
+				if s := smallHeader(result.response.Header.Get(v.key)); s != "" {
+					*v.dst = s
+				}
 			}
+			reader = io.NewSectionReader(old.file, headerSize, old.meta.Length)
 		}
-		reader = io.NewSectionReader(old.file, headerSize, old.meta.Length)
 	}
 	if meta.Length > p.MaxObjectBytes {
 		p.log.Warn("object exceeds cache proxy size limit", "upstream", result.source, "key", key, "size", meta.Length)
@@ -203,7 +215,7 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, host originHost, object
 		return failure{status: http.StatusServiceUnavailable}
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	f.publish(tmp, meta)
+	f.publish(tmp, meta, label)
 
 	n, err := copyToFill(ctx, f, tmp, reader, meta.Length, p.MaxObjectBytes)
 	if err != nil {
@@ -211,7 +223,9 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, host originHost, object
 		return failure{status: http.StatusBadGateway}
 	}
 	// The upstream limit protects the transfer, not the local cache commit.
-	result.response.Body.Close()
+	if result.response != nil {
+		result.response.Body.Close()
+	}
 	meta.Length = n
 	if cacheable {
 		meta.ComponentID = r.componentID(object)

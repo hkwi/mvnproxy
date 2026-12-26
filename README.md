@@ -199,6 +199,10 @@ egress attempt. Direct fallback is not implied when the list is nonempty.
 
 Set `normal_cache` and `eager_cache` on an origin in the `-origins` file.
 Their TTLs govern on-demand checks, not scheduled polling or disk retention.
+A route can reuse a cached hit or miss from the same upstream URL and egress
+settings even if another route accessed it as a mirror. Reuse keeps the
+original check time and does not replace an origin check required by the
+receiving route.
 
 | Cached result | `normal_cache` default | `eager_cache` default after origin confirmation |
 | --- | --- | --- |

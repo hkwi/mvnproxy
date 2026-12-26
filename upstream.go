@@ -24,6 +24,7 @@ import (
 type originResolver struct {
 	cacheKey     string
 	sourceID     string
+	egressScope  string
 	metricName   string
 	mavenPaths   []string
 	normalCache  normalCachePolicy
@@ -138,6 +139,7 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 	if len(proxies) == 0 {
 		proxies = []string{"direct"}
 	}
+	u.egressScope = digest(options.CAFile + "\x00" + strings.Join(proxies, "\x00"))
 	for _, raw := range proxies {
 		var proxy func(*http.Request) (*url.URL, error)
 		switch raw {
@@ -288,11 +290,14 @@ func (b *inheritedBody) Close() error {
 }
 
 type upstreamResult struct {
-	response *http.Response
-	redirect *redirectedObject
-	target   string
-	endpoint string
-	failure  failure
+	response   *http.Response
+	cached     diskEntry
+	cachedMiss bool
+	checkedAt  time.Time
+	redirect   *redirectedObject
+	target     string
+	endpoint   string
+	failure    failure
 }
 
 func (s *upstreamClient) endpoint(ctx context.Context, host originHost, source sourceEndpoint, path, method string, old *record, budget int) upstreamResult {
