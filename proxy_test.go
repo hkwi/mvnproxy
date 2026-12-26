@@ -1,0 +1,481 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const object = "org/example/widget/1/widget-1.jar"
+const route = "/repository/public/"
+
+func remote(t *testing.T, fn http.HandlerFunc) string {
+	t.Helper()
+	s := httptest.NewServer(fn)
+	t.Cleanup(s.Close)
+	return s.URL
+}
+
+func testConfig(t *testing.T, sources ...upstreamConfig) config {
+	t.Helper()
+	c := defaultConfig()
+	c.CacheDir = t.TempDir()
+	c.FetchTimeout = duration(4 * time.Second)
+	c.QueueTimeout = duration(150 * time.Millisecond)
+	c.Upstreams = make(map[string]upstreamConfig)
+	var names []string
+	for i, s := range sources {
+		name := "source-" + strconv.Itoa(i)
+		c.Upstreams[name] = s
+		names = append(names, name)
+	}
+	c.Repositories = map[string]repoConfig{"public": {Upstreams: names}}
+	return c
+}
+
+func launch(t *testing.T, c config) (*proxy, string, *http.Client) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	p, err := newProxy(ctx, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(p)
+	t.Cleanup(func() { cancel(); s.Close(); p.closeIdleConnections() })
+	client := s.Client()
+	client.Timeout = 3 * time.Second
+	return p, s.URL, client
+}
+
+func request(t *testing.T, c *http.Client, method, url string, h map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range h {
+		req.Header.Set(k, v)
+	}
+	res, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { res.Body.Close() })
+	return res
+}
+
+func body(t *testing.T, res *http.Response, status int) string {
+	t.Helper()
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != status {
+		t.Fatalf("got status=%d body=%q err=%v; want status=%d", res.StatusCode, b, err, status)
+	}
+	return string(b)
+}
+
+func await(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out")
+	}
+}
+
+func TestStreamingCoalescesAndPersists(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int64
+	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repo/"+object {
+			t.Errorf("bad path: %s", r.URL.Path)
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Length", "8")
+		w.Header().Set("ETag", `"demo"`)
+		fmt.Fprint(w, "abcd")
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+			fmt.Fprint(w, "efgh")
+		case <-r.Context().Done():
+		}
+	})
+	c := testConfig(t, upstreamConfig{URL: up + "/repo"})
+	p, base, client := launch(t, c)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", base+route+object, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Body.Close()
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(first.Body, head); err != nil || string(head) != "abcd" {
+		t.Fatalf("stream first fragment: %q %v", head, err)
+	}
+	second := request(t, client, "GET", base+route+object, nil)
+	if _, err := io.ReadFull(second.Body, head); err != nil || string(head) != "abcd" {
+		t.Fatalf("coalesced first fragment: %q %v", head, err)
+	}
+	cancel()
+	close(release)
+	if got := body(t, second, 200); got != "efgh" || p.metrics.joined.Load() != 1 {
+		t.Fatalf("coalesced remainder %q", got)
+	}
+	// Read the committed bytes using a fresh process-equivalent cache instance.
+	_, again, client2 := launch(t, c)
+	rangeRes := request(t, client2, "GET", again+route+object, map[string]string{"Range": "bytes=2-4"})
+	if got := body(t, rangeRes, 206); got != "cde" || rangeRes.Header.Get("X-Cache") != "HIT" {
+		t.Fatalf("cache range=%q headers=%v", got, rangeRes.Header)
+	}
+	if got := body(t, request(t, client2, "GET", again+route+object, map[string]string{"If-None-Match": `"demo"`}), 304); got != "" {
+		t.Fatalf("unexpected 304 body %q", got)
+	}
+	headRes := request(t, client2, "HEAD", again+route+object, nil)
+	if got := body(t, headRes, 200); got != "" || headRes.ContentLength != 8 || calls.Load() != 1 {
+		t.Fatalf("HEAD length=%d requests=%d", headRes.ContentLength, calls.Load())
+	}
+}
+
+func TestRateLimitDoesNotRotateEgressOrMirrors(t *testing.T) {
+	var a, b atomic.Int64
+	limited := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		a.Add(1)
+		w.Header().Set("Retry-After", "8")
+		w.WriteHeader(429)
+	})
+	unexpected := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		b.Add(1)
+		w.WriteHeader(404)
+	})
+	c := testConfig(t, upstreamConfig{
+		URL: "http://primary.invalid/maven2", Mirrors: []string{"http://mirror.invalid/repo"},
+		Proxies: []string{limited, unexpected},
+	})
+	c.Repositories["alias"] = c.Repositories["public"]
+	_, base, client := launch(t, c)
+	for _, p := range []string{route + object, route + "other.jar", "/repository/alias/" + object} {
+		res := request(t, client, "GET", base+p, nil)
+		seconds, _ := strconv.Atoi(res.Header.Get("Retry-After"))
+		body(t, res, 429)
+		if seconds < 7 || seconds > 8 {
+			t.Fatalf("bad Retry-After %d", seconds)
+		}
+	}
+	if a.Load() != 1 || b.Load() != 0 {
+		t.Fatalf("cooldown bypass: first=%d second=%d", a.Load(), b.Load())
+	}
+}
+
+func TestTransportFailureCanUseNextEgress(t *testing.T) {
+	var used atomic.Int64
+	broken := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		conn.Close()
+	})
+	egress := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		used.Add(1)
+		if r.URL.Host != "origin.invalid" || r.URL.Path != "/central/"+object {
+			t.Errorf("wrong proxy target: %v", r.URL)
+		}
+		fmt.Fprint(w, "from proxy")
+	})
+	_, base, client := launch(t, testConfig(t, upstreamConfig{
+		URL: "http://origin.invalid/central", Proxies: []string{broken, egress},
+	}))
+	if got := body(t, request(t, client, "GET", base+route+object, nil), 200); got != "from proxy" || used.Load() != 1 {
+		t.Fatalf("egress failover returned %q, used %d", got, used.Load())
+	}
+}
+
+func TestNegativeCacheOnlyAfterAuthoritativeMiss(t *testing.T) {
+	var misses, mirrors atomic.Int64
+	primary := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		if misses.Add(1) == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(404)
+	})
+	mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		mirrors.Add(1)
+		w.WriteHeader(503)
+	})
+	c := testConfig(t, upstreamConfig{URL: primary, Mirrors: []string{mirror},
+		KnownAbsent: []string{`^org/example/widget/1/widget-1\.module$`}})
+	p, base, client := launch(t, c)
+	body(t, request(t, client, "GET", base+route+"org/example/widget/1/widget-1.module", nil), 404)
+	if misses.Load() != 0 || mirrors.Load() != 0 {
+		t.Fatal("configured invariant reached upstream")
+	}
+	for _, code := range []int{502, 404, 404} {
+		body(t, request(t, client, "GET", base+route+object, nil), code)
+	}
+	if misses.Load() != 2 || mirrors.Load() != 1 {
+		t.Fatalf("negative cache calls %d and %d", misses.Load(), mirrors.Load())
+	}
+	p.negative.add(p.repositories["public"].upstreams[0].negativeKey(object), time.Now().Add(-time.Second), false)
+	body(t, request(t, client, "GET", base+route+object, nil), 404)
+	if misses.Load() != 3 || mirrors.Load() != 1 {
+		t.Fatal("expired negative cache entry did not refetch from the primary only")
+	}
+}
+
+func TestRedirectSchedulesDestinationAndDoesNotForwardCredentials(t *testing.T) {
+	t.Setenv("UP_TOKEN", "synthetic-token")
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int64
+	dest := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("upstream auth leaked over a cross-origin redirect")
+		}
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			fmt.Fprint(w, "redirected")
+		case <-r.Context().Done():
+		}
+	})
+	src := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer synthetic-token" {
+			t.Error("missing upstream auth")
+		}
+		http.Redirect(w, r, dest+r.URL.Path+"?opaque=1", 302)
+	})
+	c := testConfig(t, upstreamConfig{URL: src, Concurrency: 4, RedirectOrigins: []string{dest}, BearerTokenEnv: "UP_TOKEN"})
+	c.OriginConcurrent = 1
+	_, base, client := launch(t, c)
+	first := make(chan *http.Response, 1)
+	errs := make(chan error, 1)
+	go func() {
+		res, err := client.Get(base + route + object)
+		first <- res
+		errs <- err
+	}()
+	await(t, started)
+	second := request(t, client, "GET", base+route+"other.jar", nil)
+	body(t, second, 503)
+	close(release)
+	if err := <-errs; err != nil {
+		t.Fatal(err)
+	}
+	if got := body(t, <-first, 200); got != "redirected" || calls.Load() != 1 {
+		t.Fatalf("redirect result %q, destination called %d", got, calls.Load())
+	}
+	c.Upstreams["source-0"] = upstreamConfig{URL: src, BearerTokenEnv: "UP_TOKEN"}
+	_, base, client = launch(t, c)
+	body(t, request(t, client, "GET", base+route+object, nil), 502)
+	if calls.Load() != 1 {
+		t.Fatal("a redirect reached an unlisted origin")
+	}
+}
+
+func TestStaleRevalidationAndCooldown(t *testing.T) {
+	var seen atomic.Int64
+	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		switch seen.Add(1) {
+		case 1:
+			w.Header().Set("ETag", `"stable"`)
+			fmt.Fprint(w, "<metadata/>")
+		case 2:
+			if v := r.Header.Get("If-None-Match"); v != `"stable"` {
+				t.Errorf("upstream validator=%q", v)
+			}
+			w.WriteHeader(304)
+		default:
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(429)
+		}
+	})
+	c := testConfig(t, upstreamConfig{URL: up})
+	zero := duration(0)
+	repo := c.Repositories["public"]
+	repo.MetadataTTL = &zero
+	c.Repositories["public"] = repo
+	_, base, client := launch(t, c)
+	for i := range 4 {
+		r := request(t, client, "GET", base+route+"org/example/widget/maven-metadata.xml", nil)
+		if content := body(t, r, 200); content != "<metadata/>" || (i >= 2) != (r.Header.Get("X-Cache") == "STALE") {
+			t.Fatalf("iteration %d, body=%q headers=%v", i, content, r.Header)
+		}
+	}
+	if seen.Load() != 3 {
+		t.Fatalf("upstream requests=%d", seen.Load())
+	}
+}
+
+func TestPartialDownloadIsNotCached(t *testing.T) {
+	var calls atomic.Int64
+	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "6")
+		if calls.Add(1) == 1 {
+			fmt.Fprint(w, "abc")
+			w.(http.Flusher).Flush()
+			return
+		}
+		fmt.Fprint(w, "abcdef")
+	})
+	_, base, client := launch(t, testConfig(t, upstreamConfig{URL: up}))
+	r := request(t, client, "GET", base+route+object, nil)
+	if r.StatusCode == 200 {
+		if _, err := io.ReadAll(r.Body); err == nil {
+			t.Fatal("a truncated stream appeared complete")
+		}
+	} else {
+		body(t, r, 502)
+	}
+	r.Body.Close()
+	if got := body(t, request(t, client, "GET", base+route+object, nil), 200); got != "abcdef" || calls.Load() != 2 {
+		t.Fatalf("partial file cached: %q calls=%d", got, calls.Load())
+	}
+}
+
+func TestRetryAfterForms(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	for header, expected := range map[string]time.Duration{
+		"5": 5 * time.Second, "0": 0, "": time.Minute, "-1": time.Minute, "n/a": time.Minute,
+		now.Add(25 * time.Second).Format(http.TimeFormat):  25 * time.Second,
+		now.Add(-25 * time.Second).Format(http.TimeFormat): 0,
+	} {
+		if got := retryDeadline(header, now, time.Minute).Sub(now); got != expected {
+			t.Errorf("%q: got %v, want %v", header, got, expected)
+		}
+	}
+}
+
+func TestConfigurationAndPublicPaths(t *testing.T) {
+	if _, err := readConfig(strings.NewReader(`{"unknown":true}`)); err == nil {
+		t.Fatal("unknown configuration accepted")
+	}
+	t.Setenv("CLIENT_TOKEN", "test-auth")
+	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Method != http.MethodHead {
+			t.Errorf("unexpected upstream request %s %v", r.Method, r.Header)
+		}
+		w.Header().Set("Content-Length", "100")
+	})
+	c := testConfig(t, upstreamConfig{URL: up})
+	c.ClientTokenEnv = "CLIENT_TOKEN"
+	_, base, client := launch(t, c)
+	auth := map[string]string{"Authorization": "Bearer test-auth"}
+	body(t, request(t, client, "GET", base+route+object, nil), 401)
+	body(t, request(t, client, "PUT", base+route+object, auth), 405)
+	for _, p := range []string{"../file", "%2e%2e/file", "path%2Ffile", "x?y=1"} {
+		body(t, request(t, client, "GET", base+route+p, auth), 400)
+	}
+	res := request(t, client, "HEAD", base+route+object, auth)
+	if res.StatusCode != 200 || res.ContentLength != 100 {
+		t.Fatalf("upstream HEAD: status=%d, length=%d", res.StatusCode, res.ContentLength)
+	}
+	metrics := request(t, client, "GET", base+"/metrics", auth)
+	if out := body(t, metrics, 200); !bytes.Contains([]byte(out), []byte("maven_proxy_upstream_requests_total 1")) {
+		t.Fatalf("metrics: %s", out)
+	}
+}
+
+func TestHTTP2MultiplexesOneTLSConnection(t *testing.T) {
+	var connections atomic.Int64
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("upstream negotiated %s", r.Proto)
+		}
+		if strings.HasSuffix(r.URL.Path, "/warm.pom") {
+			fmt.Fprint(w, "warm")
+			return
+		}
+		started <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+			fmt.Fprint(w, "multiplexed")
+		}
+	}))
+	s.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	s.EnableHTTP2 = true
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	ca := filepath.Join(t.TempDir(), "upstream.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, base, client := launch(t, testConfig(t, upstreamConfig{URL: s.URL, CAFile: ca}))
+	body(t, request(t, client, "GET", base+route+"warm.pom", nil), 200)
+	type outcome struct {
+		res *http.Response
+		err error
+	}
+	results := make(chan outcome, 2)
+	for _, file := range []string{"one.jar", "two.jar"} {
+		go func() {
+			res, err := client.Get(base + route + file)
+			results <- outcome{res, err}
+		}()
+	}
+	await(t, started)
+	await(t, started)
+	close(release)
+	for range 2 {
+		result := <-results
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		if b := body(t, result.res, 200); b != "multiplexed" {
+			t.Fatalf("unexpected body %q", b)
+		}
+	}
+	if n := connections.Load(); n != 1 {
+		t.Fatalf("expected one multiplexed upstream TCP connection, got %d", n)
+	}
+}
+
+func TestMirrorFallbackAndCacheEviction(t *testing.T) {
+	var primaryCalls atomic.Int64
+	src := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls.Add(1)
+		w.WriteHeader(503)
+	})
+	mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, r.URL.Path)
+	})
+	c := testConfig(t, upstreamConfig{URL: src, Mirrors: []string{mirror}})
+	c.MaxEntries = 1
+	_, base, client := launch(t, c)
+	for _, p := range []string{"one.jar", "two.jar", "two.jar", "one.jar"} {
+		if got := body(t, request(t, client, "GET", base+route+p, nil), 200); got != "/"+p {
+			t.Fatalf("mirror fallback returned %q", got)
+		}
+	}
+	if primaryCalls.Load() != 3 {
+		t.Fatalf("unexpected upstream requests: %d", primaryCalls.Load())
+	}
+}

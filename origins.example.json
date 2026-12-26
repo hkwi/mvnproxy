@@ -1,0 +1,9 @@
+{
+  "plugins.gradle.org": {
+    "mounts": {
+      "/repository/gradle-plugins/": "/m2/"
+    },
+    "maven_paths": ["/m2/"],
+    "redirect_origins": ["https://plugins-artifacts.gradle.org"]
+  }
+}
