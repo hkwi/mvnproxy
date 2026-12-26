@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -24,13 +25,15 @@ type eagerCheck struct {
 	ArtifactID string `json:"artifact_id"`
 }
 
+var validCoordinate = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
 func (r eagerCheck) valid() bool {
-	if !validName.MatchString(r.ArtifactID) {
+	if !validCoordinate.MatchString(r.ArtifactID) {
 		return false
 	}
 	if r.GroupID != "" {
 		for _, part := range strings.Split(r.GroupID, ".") {
-			if !validName.MatchString(part) {
+			if !validCoordinate.MatchString(part) {
 				return false
 			}
 		}
@@ -46,7 +49,7 @@ type eagerCheckRegistry struct {
 }
 
 func openEagerCheckRegistry(dir, staging string) (*eagerCheckRegistry, error) {
-	reg := &eagerCheckRegistry{file: filepath.Join(dir, "freshness.json"), staging: staging, rules: make(map[eagerCheck]bool)}
+	reg := &eagerCheckRegistry{file: filepath.Join(dir, "eager-checks.json"), staging: staging, rules: make(map[eagerCheck]bool)}
 	f, err := os.Open(reg.file)
 	if errors.Is(err, os.ErrNotExist) {
 		return reg, nil
@@ -55,10 +58,7 @@ func openEagerCheckRegistry(dir, staging string) (*eagerCheckRegistry, error) {
 		return nil, err
 	}
 	defer f.Close()
-	var rules []struct {
-		eagerCheck
-		LegacyRepository string `json:"repository,omitempty"`
-	}
+	var rules []eagerCheck
 	if err := decodeOne(io.LimitReader(f, 8*mib), &rules); err != nil {
 		return nil, err
 	}
@@ -69,7 +69,7 @@ func openEagerCheckRegistry(dir, staging string) (*eagerCheckRegistry, error) {
 		if !r.valid() {
 			return nil, fmt.Errorf("invalid eager check for artifact %q", r.ArtifactID)
 		}
-		reg.rules[r.eagerCheck] = true
+		reg.rules[r] = true
 	}
 	return reg, nil
 }

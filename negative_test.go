@@ -25,7 +25,7 @@ func TestPackagingDoesNotHidePresentJAR(t *testing.T) {
 			w.WriteHeader(404)
 		}
 	})
-	p, base, client := launch(t, testConfig(t, upstreamConfig{URL: up}))
+	p, base, client := launch(t, testConfig(t, up))
 	body(t, request(t, client, "GET", base+route+dir+".pom", nil), 200)
 	if got := body(t, request(t, client, "GET", base+route+dir+".jar", nil), 200); got != "present, even with pom packaging" {
 		t.Fatalf("jar was not fetched: %q", got)
@@ -59,7 +59,7 @@ func TestPublishedReleaseMissesSurviveRestart(t *testing.T) {
 			w.WriteHeader(404)
 		}
 	})
-	c := testConfig(t, upstreamConfig{URL: up})
+	c := testConfig(t, up)
 	p, base, client := launch(t, c)
 	long := []string{a + ".jar", a + "-sources.jar", b + ".module", b + ".jar", b + "-distribution.tar.gz.sha256"}
 	short := []string{v + ".module", snapshot + ".jar", group + "maven-metadata.xml"}
@@ -73,7 +73,7 @@ func TestPublishedReleaseMissesSurviveRestart(t *testing.T) {
 		t.Fatalf("extended misses: %d, want %d", n, len(long))
 	}
 	checkAt := time.Now()
-	u := p.repositories["public"].upstreams[0]
+	u := p.hostNames.forHost(hostOf(up)).resolver
 	saved, err := readNegative(filepath.Join(c.CacheDir, "negative", u.negativeKey(a+".jar")))
 	deadline := saved.Until
 	if err != nil || deadline.Sub(checkAt) < 47*time.Hour || deadline.Sub(checkAt) > 48*time.Hour {
@@ -119,21 +119,26 @@ func TestReleaseMissRequiresSameSourceAndNoUpstreamFailure(t *testing.T) {
 		w.Header().Set("Retry-After", "30")
 		w.WriteHeader(429)
 	})
-	p, base, client := launch(t, testConfig(t, upstreamConfig{URL: primary}, upstreamConfig{URL: second}))
-	body(t, request(t, client, "GET", base+route+"org/example/widget/1/widget-1.pom", nil), 200)
-	body(t, request(t, client, "GET", base+route+object, nil), 429)
+	c := testConfig(t, primary)
+	const other = "/repository/other/"
+	testOrigin(c, second, other, hostConfig{CAFile: c.hosts[hostOf(primary)].CAFile})
+	p, base, client := launch(t, c)
+	body(t, request(t, client, "GET", base+other+"org/example/widget/1/widget-1.pom", nil), 200)
+	body(t, request(t, client, "GET", base+route+object, nil), 404)
+	body(t, request(t, client, "GET", base+other+object, nil), 429)
 	if n := p.metrics.negativeExtended.Load(); n != 0 {
-		t.Fatalf("extended a miss using a different source's POM or an upstream error: %d", n)
+		t.Fatalf("extended a miss using a different origin's POM or an upstream error: %d", n)
 	}
-	ups := p.repositories["public"].upstreams
-	if !p.negative.contains(ups[0].negativeKey(object), time.Now()) ||
-		p.negative.contains(ups[1].negativeKey(object), time.Now()) {
+	a, b := p.hostNames.forHost(hostOf(primary)).resolver, p.hostNames.forHost(hostOf(second)).resolver
+	if !p.negative.contains(a.negativeKey(object), time.Now()) ||
+		p.negative.contains(b.negativeKey(object), time.Now()) {
 		t.Fatal("did not distinguish confirmed 404 from a rate limit")
 	}
 }
 
 func TestOrdinaryMissesDoNotDisplaceDurableMisses(t *testing.T) {
-	c := testConfig(t)
+	c := defaultServerConfig()
+	c.CacheDir = t.TempDir()
 	c.MaxNegative = 2
 	d, err := openCache(c)
 	if err != nil {
@@ -166,7 +171,8 @@ func testPOM(version, packaging string) string {
 }
 
 func TestCapacityReclaimsExpiredDurableRecords(t *testing.T) {
-	c := testConfig(t)
+	c := defaultServerConfig()
+	c.CacheDir = t.TempDir()
 	c.MaxNegative = 1
 	d, err := openCache(c)
 	if err != nil {
@@ -203,12 +209,12 @@ func TestFreshVersionIndexIsReleaseEvidence(t *testing.T) {
 		}
 	})
 	t.Run("only listed version", func(t *testing.T) {
-		c := testConfig(t, upstreamConfig{URL: up})
+		c := testConfig(t, up)
 		p, base, client := launch(t, c)
 		body(t, request(t, client, "GET", base+route+index, nil), 200)
 		body(t, request(t, client, "GET", base+route+listed, nil), 404)
 		body(t, request(t, client, "GET", base+route+unlisted, nil), 404)
-		src := p.repositories["public"].upstreams[0]
+		src := p.hostNames.forHost(hostOf(up)).resolver
 		tomorrow := time.Now().Add(24 * time.Hour)
 		if !p.negative.contains(src.negativeKey(listed), tomorrow) ||
 			p.negative.contains(src.negativeKey(unlisted), tomorrow) {
@@ -219,11 +225,9 @@ func TestFreshVersionIndexIsReleaseEvidence(t *testing.T) {
 		}
 	})
 	t.Run("always revalidated metadata is not evidence", func(t *testing.T) {
-		c := testConfig(t, upstreamConfig{URL: up})
-		repo := c.Repositories["public"]
+		c := testConfig(t, up)
 		immediate := duration(0)
-		repo.MetadataTTL = &immediate
-		c.Repositories["public"] = repo
+		c.hosts[hostOf(up)].MetadataTTL = &immediate
 		p, base, client := launch(t, c)
 		body(t, request(t, client, "GET", base+route+index, nil), 200)
 		body(t, request(t, client, "GET", base+route+listed, nil), 404)
@@ -247,12 +251,12 @@ func TestOptionalPolicyForUnverifiedReleases(t *testing.T) {
 		{"zero disables only unverified release misses", 0, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := testConfig(t, upstreamConfig{URL: up, UnverifiedReleaseNegativeTTL: &tc.ttl})
+			c := testConfig(t, up, hostConfig{UnverifiedReleaseNegativeTTL: &tc.ttl})
 			p, base, client := launch(t, c)
 			for _, v := range []string{release, snapshot, metadata} {
 				body(t, request(t, client, "GET", base+route+v, nil), 404)
 			}
-			src := p.repositories["public"].upstreams[0]
+			src := p.hostNames.forHost(hostOf(up)).resolver
 			now := time.Now()
 			if p.negative.contains(src.negativeKey(release), now) != tc.cached ||
 				!p.negative.contains(src.negativeKey(snapshot), now) ||

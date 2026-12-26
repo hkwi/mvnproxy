@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -16,44 +15,24 @@ import (
 	"time"
 )
 
-type repository struct {
-	name         string
-	key          string
-	upstreams    []*upstream
-	releaseTTL   time.Duration
-	metadataTTL  time.Duration
-	snapshotTTL  time.Duration
-	staleIfError time.Duration
-	mavenPaths   []string
-	byHost       bool
+func (r *originResolver) objectKey(object string) string {
+	return digest(r.cacheKey + "\x00" + object)
 }
 
-func (r repository) objectKey(object string) string {
-	return digest(r.key + "\x00" + object)
-}
-
-func (r repository) componentID(object string) string {
+func (r *originResolver) componentID(object string) string {
 	m := r.mavenPath(object)
 	version, ok := m.componentVersion(object)
 	if !ok {
 		return noCachedComponent
 	}
-	return digest(strings.Join([]string{r.key, m.base, m.release.groupID(), m.release.artifact, version}, "\x00"))
+	return digest(strings.Join([]string{r.cacheKey, m.base, m.release.groupID(), m.release.artifact, version}, "\x00"))
 }
 
-func (r repository) accepts(cached record) bool {
-	if !r.byHost {
-		return true
-	}
-	for _, u := range r.upstreams {
-		if u.name == cached.Source {
-			return u.hasEndpoint(cached.Endpoint)
-		}
-	}
-	return false
+func (r *originResolver) accepts(cached record) bool {
+	return cached.Source == r.sourceID && r.hasEndpoint(cached.Endpoint)
 }
 
-func (r repository) lifetime(p string) time.Duration {
+func (r *originResolver) lifetime(p string) time.Duration {
 	switch r.mavenPath(p).kind {
 	case mavenMetadata:
 		return r.metadataTTL
@@ -64,7 +43,7 @@ func (r repository) lifetime(p string) time.Duration {
 	}
 }
 
-func (r repository) mavenPath(object string) mavenPath {
+func (r *originResolver) mavenPath(object string) mavenPath {
 	for _, prefix := range r.mavenPaths {
 		if relative, ok := strings.CutPrefix(object, prefix); ok {
 			m := classifyMavenPath(relative)
@@ -76,13 +55,14 @@ func (r repository) mavenPath(object string) mavenPath {
 }
 
 type proxy struct {
-	*upstreamSet
+	serverConfig
+	*upstreamClient
 	ctx          context.Context
 	cache        *diskCache
 	token        string
 	adminToken   string
 	eagerChecks  *eagerCheckRegistry
-	repositories map[string]repository
+	instances    []*originResolver
 	clientMounts clientMounts
 	negative     *negativeCache
 	fillsMu      sync.Mutex
@@ -103,77 +83,55 @@ func newProxy(ctx context.Context, c config, logger *slog.Logger) (*proxy, error
 	if err != nil {
 		return nil, err
 	}
-	urls, err := compileRepositoryURLs(c)
-	if err != nil {
-		return nil, err
-	}
-	mounts, err := compileClientMounts(c)
+	routes, err := compileOrigins(c.serverConfig, c.hosts)
 	if err != nil {
 		return nil, err
 	}
 	p := &proxy{
-		ctx: ctx, token: token, adminToken: adminToken, repositories: make(map[string]repository), fills: make(map[string]*fill), clientMounts: mounts,
-		upstreamSet: &upstreamSet{config: c, log: logger, origins: make(map[string]*gate), repositoryURLs: urls, metrics: &metrics{}},
+		serverConfig: c.serverConfig,
+		ctx:          ctx, token: token, adminToken: adminToken, instances: routes.instances,
+		fills: make(map[string]*fill), clientMounts: routes.mounts,
+		upstreamClient: &upstreamClient{
+			queueTimeout: time.Duration(c.QueueTimeout), defaultCooldown: time.Duration(c.DefaultCooldown),
+			destinations: make(map[string]*gate), hostNames: routes.names, log: logger, metrics: &metrics{},
+		},
 	}
-	upstreams := make(map[string]*upstream)
-	for name, uc := range c.Upstreams {
-		up, err := parseUpstream(c, name, uc)
-		if err != nil {
-			return nil, err
+	groups := make(map[*originResolver]*gate, len(routes.instances))
+	for address, host := range routes.names {
+		g := groups[host.resolver]
+		if g == nil {
+			g = newGate(c.OriginConcurrent)
+			groups[host.resolver] = g
 		}
-		upstreams[name] = up
-		p.metrics.trackUpstream(up, uc.host)
-		for o := range up.allowed {
-			if p.origins[o] == nil {
-				p.origins[o] = newGate(c.OriginConcurrent)
+		p.destinations[address] = g
+	}
+	for _, r := range routes.instances {
+		p.metrics.trackUpstream(r)
+		for dest := range r.allowed {
+			if p.destinations[dest] == nil {
+				p.destinations[dest] = newGate(c.OriginConcurrent)
 			}
 		}
-	}
-	for name, rc := range c.Repositories {
-		r := repository{
-			name: name, mavenPaths: rc.mavenPaths, byHost: rc.host != "",
-			releaseTTL: ttl(rc.ReleaseTTL, 7*24*time.Hour), metadataTTL: ttl(rc.MetadataTTL, 5*time.Minute),
-			snapshotTTL: ttl(rc.SnapshotTTL, time.Minute), staleIfError: ttl(rc.StaleIfError, 24*time.Hour),
-		}
-		var sources []upstreamConfig
-		for _, up := range rc.Upstreams {
-			r.upstreams = append(r.upstreams, upstreams[up])
-			cfg := c.Upstreams[up].cacheScopeConfig()
-			cfg.ReleaseNegativeTTL = nil
-			cfg.UnverifiedReleaseNegativeTTL = nil
-			sources = append(sources, cfg)
-		}
-		scope, err := json.Marshal(sources)
-		if err != nil {
-			return nil, err
-		}
-		if rc.host != "" {
-			r.key = digest("host-v1\x00" + rc.host)
-		} else {
-			r.key = digest("v1\x00" + name + "\x00" + strings.Join(rc.Upstreams, "\x00") + "\x00" + string(scope))
-		}
-		p.repositories[name] = r
-	}
-	p.cache, err = openCache(c)
-	if err == nil {
-		p.negative, err = openNegativeCache(c, p.cache.stage, p.log, p.metrics)
-	}
-	if err == nil {
-		p.eagerChecks, err = openEagerCheckRegistry(c.CacheDir, p.cache.stage)
-	}
-	if err != nil {
-		p.closeIdleConnections()
-		return nil, err
 	}
 	return p, nil
 }
 
+func (p *proxy) openStorage() error {
+	var err error
+	p.cache, err = openCache(p.serverConfig)
+	if err == nil {
+		p.negative, err = openNegativeCache(p.serverConfig, p.cache.stage, p.log, p.metrics)
+	}
+	if err == nil {
+		p.eagerChecks, err = openEagerCheckRegistry(p.CacheDir, p.cache.stage)
+	}
+	return err
+}
+
 func (p *proxy) closeIdleConnections() {
-	for _, r := range p.repositories {
-		for _, up := range r.upstreams {
-			for _, tr := range up.transports {
-				tr.CloseIdleConnections()
-			}
+	for _, r := range p.instances {
+		for _, tr := range r.transports {
+			tr.CloseIdleConnections()
 		}
 	}
 }
@@ -195,7 +153,7 @@ func (p *proxy) awaitWorkers(ctx context.Context) {
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	name, object, ok := p.clientMounts.lookup(req.URL.Path)
+	host, object, ok := p.clientMounts.lookup(req.URL.Path)
 	if ok {
 		p.metrics.repositoryUsage.add(time.Now())
 	}
@@ -227,8 +185,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
-	repo, exists := p.repositories[name]
-	if !ok || !exists {
+	if !ok {
 		writeFailure(w, failure{status: http.StatusNotFound})
 		return
 	}
@@ -238,12 +195,13 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	p.metrics.requests.Add(1)
 	if req.Method == http.MethodHead {
-		p.serveHead(w, req, repo, object)
+		p.serveHead(w, req, host, object)
 		return
 	}
-	key := repo.objectKey(object)
-	if entry := p.openFor(repo, key); entry.file != nil {
-		if p.usePositive(repo, object, entry.meta) {
+	r := host.resolver
+	key := r.objectKey(object)
+	if entry := p.openFor(r, key); entry.file != nil {
+		if p.usePositive(r, object, entry.meta) {
 			defer entry.file.Close()
 			p.metrics.hits.Add(1)
 			serveEntry(w, req, object, entry, "HIT")
@@ -251,7 +209,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		entry.file.Close()
 	}
-	f, joined := p.join(repo, object, key)
+	f, joined := p.join(host, object, key)
 	if f == nil {
 		p.replyFailure(w, failure{status: http.StatusServiceUnavailable})
 		return
@@ -292,7 +250,7 @@ func (p *proxy) open(key string) diskEntry {
 	return entry
 }
 
-func (p *proxy) openFor(r repository, key string) diskEntry {
+func (p *proxy) openFor(r *originResolver, key string) diskEntry {
 	entry := p.open(key)
 	if entry.file != nil && !r.accepts(entry.meta) {
 		entry.file.Close()
@@ -305,36 +263,31 @@ func isFresh(r record, ttl time.Duration) bool {
 	return ttl > 0 && time.Since(r.StoredAt) < ttl && !hasDirective(r.CacheControl, "no-cache")
 }
 
-func (p *proxy) usePositive(r repository, object string, cached record) bool {
+func (p *proxy) usePositive(r *originResolver, object string, cached record) bool {
 	m := r.mavenPath(object)
-	for _, u := range r.upstreams {
-		if cached.Source != u.name {
-			continue
-		}
-		if m.kind == mavenRelease && u.immutable && !hasDirective(cached.CacheControl, "no-cache") {
-			return true
-		}
-		if m.mutable() && u.authority.base != nil && cached.Endpoint != u.authority.id && p.eagerChecks.matches(m) {
-			return false
-		}
-		break
+	if m.kind == mavenRelease && r.immutable && !hasDirective(cached.CacheControl, "no-cache") {
+		return true
+	}
+	if m.mutable() && cached.Endpoint != r.authority.id && p.eagerChecks.matches(m) {
+		return false
 	}
 	return isFresh(cached, r.lifetime(object))
 }
 
-func mayServeStale(entry diskEntry, r repository, object string, fail failure) bool {
+func mayServeStale(entry diskEntry, r *originResolver, object string, fail failure) bool {
 	return entry.file != nil && r.staleIfError > 0 &&
 		!hasDirective(entry.meta.CacheControl, "no-cache", "must-revalidate", "proxy-revalidate") &&
 		(fail.status == http.StatusTooManyRequests || fail.status >= 500) &&
 		time.Since(entry.meta.StoredAt)-r.lifetime(object) <= r.staleIfError
 }
 
-func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, r repository, object string) {
+func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, host originHost, object string) {
 	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(p.FetchTimeout))
 	defer cancel()
 	budget := p.MaxRedirects
 	visited := make(map[string]bool)
 	for {
+		r := host.resolver
 		key := r.objectKey(object)
 		if visited[key] {
 			p.replyFailure(w, failure{status: http.StatusBadGateway})
@@ -352,7 +305,7 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, r repository
 			old.file.Close()
 			return
 		}
-		result := p.resolve(ctx, r, object, http.MethodHead, oldMeta, budget)
+		result := p.resolve(ctx, host, object, http.MethodHead, oldMeta, budget)
 		if mayServeStale(old, r, object, result.failure) {
 			serveEntry(w, req, object, old, "STALE")
 			old.file.Close()
@@ -362,7 +315,7 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, r repository
 			old.file.Close()
 		}
 		if next := result.redirect; next != nil {
-			r, object = p.repositories[next.repository], next.path
+			host, object = next.host, next.path
 			budget -= next.hops
 			continue
 		}
@@ -386,84 +339,76 @@ type resolved struct {
 	source string
 }
 
-func (p *proxy) resolve(ctx context.Context, r repository, object, method string, old *record, budget int) resolved {
-	fail := failure{status: http.StatusNotFound}
-	m := r.mavenPath(object)
+func (p *proxy) resolve(ctx context.Context, host originHost, object, method string, old *record, budget int) resolved {
+	missResult := resolved{upstreamResult: upstreamResult{failure: failure{status: http.StatusNotFound}}}
+	u := host.resolver
+	if ctx.Err() != nil {
+		return resolved{upstreamResult: upstreamResult{failure: failure{status: http.StatusGatewayTimeout}}}
+	}
+	if len(u.include) != 0 && !matches(u.include, object) || matches(u.exclude, object) {
+		return missResult
+	}
+	if matches(u.absent, object) {
+		p.metrics.negativeHits.Add(1)
+		return missResult
+	}
+	m := u.mavenPath(object)
 	registered := p.eagerChecks.matches(m)
-	for _, u := range r.upstreams {
-		if ctx.Err() != nil {
-			break
-		}
-		if len(u.include) != 0 && !matches(u.include, object) || matches(u.exclude, object) {
-			continue
-		}
-		key := u.negativeKey(object)
-		if matches(u.absent, object) {
-			p.metrics.negativeHits.Add(1)
-			continue
-		}
-		managed := u.authority.base != nil
-		now := time.Now()
-		miss := p.negative.lookup(key, now, managed)
-		if r.byHost && !miss.Until.IsZero() && !u.hasEndpoint(miss.Endpoint) {
-			miss = absence{}
-		}
-		freshMiss := now.Before(miss.Until)
-		originOnly := managed && ((!miss.Until.IsZero() && (!freshMiss || registered && miss.Endpoint != u.authority.id)) ||
-			(old != nil && old.Source == u.name && m.mutable()))
-		if freshMiss && !originOnly {
-			p.metrics.negativeHits.Add(1)
-			continue
-		}
-		validators := old
-		if method == http.MethodHead {
-			validators = nil
-		}
-		plan := sourcePlan{originOnly: originOnly, verifyMirror: managed && registered, mutable: m.mutable()}
-		result := p.resolveUpstream(ctx, u, r.name, object, method, validators, budget, plan)
-		if result.response != nil || result.redirect != nil {
-			return resolved{result, u.name}
-		}
-		if result.failure.status == http.StatusNotFound {
-			if method == http.MethodGet {
-				p.rememberMiss(r, u, object, key, result.endpoint)
-			}
-		} else {
-			if freshMiss && originOnly {
-				p.metrics.negativeHits.Add(1)
-			} else {
-				fail = preferFailure(fail, result.failure)
-			}
-		}
+	key := u.negativeKey(object)
+	now := time.Now()
+	miss := p.negative.lookup(key, now, true)
+	if !u.hasEndpoint(miss.Endpoint) {
+		miss = absence{}
 	}
-	if ctx.Err() != nil && fail.status == http.StatusNotFound {
-		fail.status = http.StatusGatewayTimeout
+	freshMiss := now.Before(miss.Until)
+	originOnly := !miss.Until.IsZero() && (!freshMiss || registered && miss.Endpoint != u.authority.id) ||
+		old != nil && m.mutable()
+	if freshMiss && !originOnly {
+		p.metrics.negativeHits.Add(1)
+		return missResult
 	}
-	return resolved{upstreamResult: upstreamResult{failure: fail}}
+	if method == http.MethodHead {
+		old = nil
+	}
+	plan := sourcePlan{originOnly: originOnly, verifyMirror: registered, mutable: m.mutable()}
+	result := p.resolveUpstream(ctx, host, object, method, old, budget, plan)
+	if result.failure.status == http.StatusNotFound {
+		if method == http.MethodGet {
+			p.rememberMiss(u, object, key, result.endpoint)
+		}
+	} else if result.failure.status != 0 && freshMiss && originOnly {
+		p.metrics.negativeHits.Add(1)
+		return missResult
+	}
+	return resolved{result, u.sourceID}
 }
 
 type sourcePlan struct {
 	originOnly, verifyMirror, mutable bool
 }
 
-func (p *proxy) resolveUpstream(ctx context.Context, u *upstream, repo, object, method string, old *record, budget int, plan sourcePlan) upstreamResult {
-	release, fail := u.gate.acquire(ctx, time.Duration(p.QueueTimeout))
+func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, method string, old *record, budget int, plan sourcePlan) upstreamResult {
+	u := host.resolver
+	authority := host.authorityEndpoint()
+	release, fail := u.gate.acquire(ctx, p.queueTimeout)
 	if release == nil {
 		return upstreamResult{failure: fail}
 	}
 	failed := failure{status: http.StatusNotFound}
-	sources := u.endpoints
+	sources := u.mirrors
 	if plan.originOnly {
-		sources = []sourceEndpoint{u.authority}
+		sources = nil
 	}
-	triedOrigin := false
-	for _, source := range sources {
-		triedOrigin = triedOrigin || source.id == u.authority.id
-		result, stop := p.trySource(ctx, u, source, repo, object, method, old, budget)
+	for i := 0; i <= len(sources); i++ {
+		source := authority
+		if i < len(sources) {
+			source = sources[i]
+		}
+		result, stop := p.trySource(ctx, host, source, object, method, old, budget)
 		if result.endpoint != "" {
-			if plan.verifyMirror && !triedOrigin && result.endpoint != u.authority.id && result.redirect == nil &&
+			if plan.verifyMirror && source.id != u.authority.id && result.endpoint != u.authority.id && result.redirect == nil &&
 				(plan.mutable || result.failure.status == http.StatusNotFound) {
-				check, _ := p.trySource(ctx, u, u.authority, repo, object, method, old, budget)
+				check, _ := p.trySource(ctx, host, authority, object, method, old, budget)
 				if check.endpoint != "" {
 					if result.response != nil {
 						result.response.Body.Close()
@@ -479,7 +424,7 @@ func (p *proxy) resolveUpstream(ctx context.Context, u *upstream, repo, object, 
 			return result
 		}
 		failed = preferFailure(failed, result.failure)
-		if stop || ctx.Err() != nil || result.failure.status == http.StatusTooManyRequests && source.cooldown == &u.gate.cooldown {
+		if stop || ctx.Err() != nil {
 			break
 		}
 	}
@@ -487,8 +432,9 @@ func (p *proxy) resolveUpstream(ctx context.Context, u *upstream, repo, object, 
 	return upstreamResult{failure: failed}
 }
 
-func (p *proxy) trySource(ctx context.Context, u *upstream, source sourceEndpoint, repo, object, method string, old *record, budget int) (upstreamResult, bool) {
-	result := p.endpoint(ctx, u, source, repo, object, method, old, budget)
+func (p *proxy) trySource(ctx context.Context, host originHost, source sourceEndpoint, object, method string, old *record, budget int) (upstreamResult, bool) {
+	u := host.resolver
+	result := p.endpoint(ctx, host, source, object, method, old, budget)
 	if result.redirect != nil {
 		result.endpoint = source.id
 		return result, false
@@ -503,7 +449,7 @@ func (p *proxy) trySource(ctx context.Context, u *upstream, source sourceEndpoin
 			return result, false
 		}
 	case http.StatusNotModified:
-		if old != nil && old.Source == u.name && old.Target == result.target &&
+		if old != nil && old.Source == u.sourceID && old.Target == result.target &&
 			(old.ETag != "" || old.LastModified != "") {
 			return result, false
 		}
@@ -512,7 +458,7 @@ func (p *proxy) trySource(ctx context.Context, u *upstream, source sourceEndpoin
 		return upstreamResult{endpoint: result.endpoint, failure: failure{status: http.StatusNotFound}}, false
 	}
 	resp.Body.Close()
-	p.log.Warn("upstream response refused", "upstream", u.name, "status", resp.StatusCode)
+	p.log.Warn("upstream response refused", "upstream", u.sourceID, "status", resp.StatusCode)
 	return upstreamResult{failure: failure{status: http.StatusBadGateway}},
 		resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
 }

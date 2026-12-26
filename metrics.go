@@ -38,11 +38,8 @@ type metrics struct {
 	upstreams                                                                                                        map[string]*upstreamStats
 }
 
-func (m *metrics) trackUpstream(u *upstream, host string) {
-	name := u.name
-	if host != "" {
-		name = "host:" + host
-	}
+func (m *metrics) trackUpstream(u *originResolver) {
+	name := u.metricName
 	stats := &upstreamStats{name: name, responses: make(map[string]*responseCodes, len(u.allowed))}
 	for origin := range u.allowed {
 		stats.responses[origin] = new(responseCodes)

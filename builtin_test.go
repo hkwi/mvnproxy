@@ -1,11 +1,16 @@
 package main
 
 import (
+	"context"
+	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func writeTestConfig(t *testing.T, contents string) string {
@@ -35,40 +40,29 @@ func TestBuiltinCentralWithoutConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mounts, err := compileClientMounts(c)
+	p, err := newProxy(context.Background(), c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	name, path, ok := mounts.lookup("/repository/maven-public/" + object)
-	if !ok || path != "maven2/"+object {
-		t.Fatalf("Central mount: %q %q %t", name, path, ok)
+	entry, path, ok := p.clientMounts.lookup("/repository/maven-public/" + object)
+	if !ok || path != "maven2/"+object || entry.name != centralHost {
+		t.Fatalf("Central mount: %+v %q %t", entry, path, ok)
 	}
-	for _, host := range []string{"repo.maven.apache.org", "repo1.maven.org"} {
-		if repo, obj, ok := mounts.lookup("/" + host + "/maven2/" + object); !ok || repo != name || obj != path {
-			t.Fatalf("%s: %q %q %t", host, repo, obj, ok)
+	for _, name := range []string{centralHost, centralAlias} {
+		target, obj, ok := p.clientMounts.lookup("/" + name + "/maven2/" + object)
+		if !ok || target.name != name || target.resolver != entry.resolver || obj != path {
+			t.Fatalf("%s: %+v %q %t", name, target, obj, ok)
+		}
+		redirect, matched := p.hostNames.redirect(&url.URL{Scheme: "https", Host: name, Path: "/" + path})
+		if !matched || redirect == nil || redirect.host != target || redirect.path != path {
+			t.Fatalf("redirect from %s: %+v matched=%t", name, redirect, matched)
 		}
 	}
-	routes, err := compileRepositoryURLs(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		host  string
-		alias bool
-	}{{"repo.maven.apache.org", false}, {"repo1.maven.org", true}} {
-		redirect, matched := routes.lookup(&url.URL{Scheme: "https", Host: tc.host, Path: "/" + path})
-		if !matched || redirect == nil || redirect.repository != name || redirect.path != path || redirect.aliasOnly != tc.alias {
-			t.Fatalf("redirect from %s: %+v matched=%t", tc.host, redirect, matched)
-		}
-	}
-	up := c.Upstreams[name]
-	want := []sourceURL{
-		{URL: "https://maven-central.storage.googleapis.com"},
-		{URL: "https://repo.maven.apache.org", Origin: true, Aliases: []string{"https://repo1.maven.org"}},
-	}
-	if !reflect.DeepEqual(up.SourceURLs, want) || !up.ImmutableReleases ||
-		!reflect.DeepEqual(c.Repositories[name].mavenPaths, []string{"maven2/"}) || len(c.Repositories) != 1 {
-		t.Fatalf("built-in upstream: %+v; repositories: %+v", up, c.Repositories)
+	r := entry.resolver
+	want := []string{"https://maven-central.storage.googleapis.com"}
+	if !reflect.DeepEqual(mirrorURLs(r), want) || !r.immutable ||
+		!reflect.DeepEqual(r.mavenPaths, []string{"maven2/"}) || len(p.instances) != 1 {
+		t.Fatalf("built-in Central: mirrors=%v paths=%v", mirrorURLs(r), r.mavenPaths)
 	}
 
 	if _, err := loadConfig("config.json", ""); !os.IsNotExist(err) {
@@ -80,8 +74,8 @@ func TestBuiltinCentralWithoutConfig(t *testing.T) {
 	if err := os.WriteFile("config.json", []byte(`{"listen":"127.0.0.1:8081"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if c, err := loadConfig("", ""); err != nil || c.Listen != "127.0.0.1:8081" || len(c.Repositories) != 1 {
-		t.Fatalf("implicit server config: listen=%q repos=%v err=%v", c.Listen, c.Repositories, err)
+	if c, err := loadConfig("", ""); err != nil || c.Listen != "127.0.0.1:8081" || len(c.hosts) != 2 {
+		t.Fatalf("implicit server config: listen=%q repos=%v err=%v", c.Listen, c.hosts, err)
 	}
 	if err := os.WriteFile("config.json", []byte(`{"unknown":true}`), 0600); err != nil {
 		t.Fatal(err)
@@ -100,23 +94,18 @@ func TestBuiltinCentralWithOrigins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mounts, err := compileClientMounts(c)
-	if err != nil {
-		t.Fatal(err)
+	mounts, _ := testHostRoutes(t, c)
+	central, _, _ := mounts.lookup("/central/" + object)
+	want := []string{"https://mirror.invalid"}
+	if r := central.resolver; r == nil || !reflect.DeepEqual(mirrorURLs(r), want) || r.immutable {
+		t.Fatalf("explicit Central options were not used: %+v", central)
 	}
-	name, _, _ := mounts.lookup("/central/" + object)
-	want := []sourceURL{
-		{URL: "https://mirror.invalid"},
-		{URL: "https://repo.maven.apache.org", Origin: true, Aliases: []string{"https://central-alias.invalid", "https://repo1.maven.org"}},
+	if target, path, ok := mounts.lookup("/central-alias.invalid/maven2/" + object); !ok ||
+		target.name != "central-alias.invalid" || target.resolver != central.resolver || path != "maven2/"+object {
+		t.Fatalf("explicit alias: %+v %q %t", target, path, ok)
 	}
-	if up := c.Upstreams[name]; !reflect.DeepEqual(up.SourceURLs, want) || up.ImmutableReleases {
-		t.Fatalf("explicit Central options were not used: %+v", up)
-	}
-	if repo, path, ok := mounts.lookup("/central-alias.invalid/maven2/" + object); !ok || repo != name || path != "maven2/"+object {
-		t.Fatalf("explicit alias: %q %q %t", repo, path, ok)
-	}
-	if repo, path, ok := mounts.lookup("/repository/maven-public/" + object); !ok || repo == name || path != "custom/"+object {
-		t.Fatalf("explicit mount: %q %q %t", repo, path, ok)
+	if target, path, ok := mounts.lookup("/repository/maven-public/" + object); !ok || target.resolver == central.resolver || path != "custom/"+object {
+		t.Fatalf("explicit mount: %+v %q %t", target, path, ok)
 	}
 }
 
@@ -125,39 +114,57 @@ func TestBuiltinCentralYieldsToConfiguredMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mounts, err := compileClientMounts(c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mounts, _ := testHostRoutes(t, c)
 	central, _, centralOK := mounts.lookup("/repo.maven.apache.org/maven2/" + object)
 	other, path, otherOK := mounts.lookup("/repository/maven-public/" + object)
-	if !centralOK || !otherOK || central == other || path != "custom/"+object {
-		t.Fatalf("Central=%q %t; custom mount=%q %q %t", central, centralOK, other, path, otherOK)
+	if !centralOK || !otherOK || central.resolver == other.resolver || path != "custom/"+object {
+		t.Fatalf("Central=%+v %t; custom mount=%+v %q %t", central, centralOK, other, path, otherOK)
 	}
 }
 
-func TestBuiltinCentralDoesNotDuplicateLegacyCentral(t *testing.T) {
-	c, err := loadConfig(writeTestConfig(t, `{
-		"upstreams":{"central":{"source_urls":[
-			"https://mirror.invalid/maven2",
-			{"url":"https://repo.maven.apache.org/maven2","aliases":["https://repo1.maven.org/maven2"],"origin":true}
-		]}},
-		"repositories":{"maven-public":{"upstreams":["central"]}}
-	}`), writeTestConfig(t, `{}`))
+func TestOldRepositorySettingsAreRejected(t *testing.T) {
+	for _, key := range []string{"upstreams", "repositories"} {
+		t.Run(key, func(t *testing.T) {
+			old := writeTestConfig(t, `{"`+key+`":{}}`)
+			_, err := loadConfig(old, writeTestConfig(t, `{"origin.invalid":{}}`))
+			if err == nil || !strings.Contains(err.Error(), `unknown field "`+key+`"`) {
+				t.Fatalf("obsolete field %q: %v", key, err)
+			}
+		})
+	}
+}
+
+func TestPoliciesBelongToTheSharedInstance(t *testing.T) {
+	c, err := loadConfig("", writeTestConfig(t, `{
+		"origin.invalid":{"concurrency":3,"metadata_ttl":"0s","negative_ttl":"2h"},
+		"alias.invalid":{"same_as":"origin.invalid"}
+	}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Upstreams) != 1 || len(c.Repositories) != 1 {
-		t.Fatalf("legacy Central configuration was duplicated: %v %v", c.Upstreams, c.Repositories)
-	}
-	routes, err := compileRepositoryURLs(c)
+	p, err := newProxy(context.Background(), c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	redirect, matched := routes.lookup(&url.URL{Scheme: "https", Host: "repo1.maven.org", Path: "/maven2/" + object})
-	if !matched || redirect == nil || redirect.repository != "maven-public" || redirect.path != object {
-		t.Fatalf("legacy redirect: %+v matched=%t", redirect, matched)
+	target, _, ok := p.clientMounts.lookup("/alias.invalid/" + object)
+	r := target.resolver
+	if !ok || target.name != "alias.invalid" || r != p.hostNames.forHost("origin.invalid").resolver || len(p.instances) != 2 {
+		t.Fatalf("host names did not share an instance: %+v", target)
 	}
+	if r.metadataTTL != 0 || r.negative.ordinary != 2*time.Hour || cap(r.gate.slots) != 3 {
+		t.Fatalf("origin policies were not applied: %+v", r)
+	}
+	if cap(p.hostNames.forHost(centralHost).resolver.gate.slots) != c.OriginConcurrent {
+		t.Fatal("origin concurrency setting escaped its own origin")
+	}
+}
+
+func mirrorURLs(r *originResolver) []string {
+	var urls []string
+	for _, source := range r.mirrors {
+		urls = append(urls, httpsHost(source.name).String())
+	}
+	return urls
 }
 
 func TestListenDefaultCanBeSetForContainer(t *testing.T) {
@@ -178,17 +185,20 @@ func TestServerConfigSetsIndependentConnectionLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, uc := range c.Upstreams {
-		u, err := parseUpstream(c, name, uc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tr := u.transports[0]
-		if cap(u.gate.slots) != 5 || tr.MaxConnsPerHost != 3 || tr.MaxIdleConnsPerHost != 3 {
-			t.Fatalf("got request limit=%d, connection limit=%d, idle limit=%d", cap(u.gate.slots), tr.MaxConnsPerHost, tr.MaxIdleConnsPerHost)
-		}
+	p, err := newProxy(context.Background(), c, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := loadConfig(writeTestConfig(t, `{"origin_tcp_connections":0}`), ""); err == nil {
+	u := p.hostNames.forHost(centralHost).resolver
+	tr := u.transports[0]
+	if cap(u.gate.slots) != 5 || tr.MaxConnsPerHost != 3 || tr.MaxIdleConnsPerHost != 3 {
+		t.Fatalf("got request limit=%d, connection limit=%d, idle limit=%d", cap(u.gate.slots), tr.MaxConnsPerHost, tr.MaxIdleConnsPerHost)
+	}
+	invalid, err := loadConfig(writeTestConfig(t, `{"origin_tcp_connections":0}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newProxy(context.Background(), invalid, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil {
 		t.Fatal("zero connection limit was accepted")
 	}
 }

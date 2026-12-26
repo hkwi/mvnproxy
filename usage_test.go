@@ -35,8 +35,7 @@ func TestRepositoryUsageMetrics(t *testing.T) {
 		}
 		fmt.Fprint(w, "synthetic artifact")
 	})
-	c := testConfig(t, upstreamConfig{URL: up})
-	c.hostMounts = append(c.hostMounts, clientMount{prefix: "/alias/", repository: "public"})
+	c := testConfig(t, up, hostConfig{Mounts: map[string]string{route: "/", "/alias/": "/"}})
 	_, base, client := launch(t, c)
 	for _, tc := range []struct {
 		method, path string
@@ -71,14 +70,14 @@ func TestRepositoryUsageMetrics(t *testing.T) {
 }
 
 func TestCachedComponentCountsSurvivePruningAndRestart(t *testing.T) {
-	c := defaultConfig()
+	c := defaultServerConfig()
 	c.CacheDir = t.TempDir()
 	c.MaxEntries = 3
 	cache, err := openCache(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo := repository{key: "repository"}
+	repo := originResolver{cacheKey: "repository"}
 	const pom = "org/example/widget/1/widget-1.pom"
 	const other = "org/example/widget/2/widget-2.jar"
 	seq := 0
@@ -124,7 +123,7 @@ func TestCachedComponentCountsSurvivePruningAndRestart(t *testing.T) {
 }
 
 func TestComponentIdentitySeparatesMavenRootsAndSnapshotVersions(t *testing.T) {
-	r := repository{key: "one", mavenPaths: []string{"maven2/", "other/"}}
+	r := originResolver{cacheKey: "one", mavenPaths: []string{"maven2/", "other/"}}
 	const snapshot = "org/example/widget/1-SNAPSHOT/widget-1-20260101.000001-1"
 	id := r.componentID("maven2/" + snapshot + ".jar")
 	if id == noCachedComponent || id != r.componentID("maven2/"+snapshot+"-sources.jar") {

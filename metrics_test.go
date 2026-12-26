@@ -29,17 +29,18 @@ func TestResponseMetricsAndCircuitBreakerLog(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	c := testConfig(t, upstreamConfig{SourceURLs: []sourceURL{
-		{URL: mirror}, {URL: up, Origin: true},
-	}})
-	c.Upstreams["other"] = upstreamConfig{URL: up + "/other"}
-	c.Repositories["other"] = repoConfig{Upstreams: []string{"other"}}
+	other := remote(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	c := testConfig(t, up, hostConfig{Mirrors: []string{hostOf(mirror)}})
+	testOrigin(c, other, "/repository/other/", hostConfig{CAFile: c.hosts[hostOf(up)].CAFile})
 	var logs bytes.Buffer
 	p, err := newProxy(context.Background(), c, slog.New(slog.NewJSONHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(p.closeIdleConnections)
+	if err := p.openStorage(); err != nil {
+		t.Fatal(err)
+	}
 
 	do := func(method, path string, want int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -56,12 +57,12 @@ func TestResponseMetricsAndCircuitBreakerLog(t *testing.T) {
 	do(http.MethodHead, "/repository/other/object.jar", http.StatusOK)
 	text := do(http.MethodGet, "/metrics", http.StatusOK).Body.String()
 	for _, want := range []string{
-		`maven_proxy_upstream_responses_total{code="429",upstream="source-0",origin="` + mirror + `"} 1`,
-		`maven_proxy_upstream_responses_total{code="302",upstream="source-0",origin="` + up + `"} 1`,
-		`maven_proxy_upstream_responses_total{code="200",upstream="source-0",origin="` + up + `"} 1`,
-		`maven_proxy_upstream_responses_total{code="200",upstream="other",origin="` + up + `"} 1`,
-		`maven_proxy_upstream_responses_total{code="404",upstream="source-0",origin="` + up + `"} 1`,
-		`maven_proxy_upstream_responses_total{code="503",upstream="source-0",origin="` + up + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="429",upstream="host:` + hostOf(up) + `",origin="` + mirror + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="302",upstream="host:` + hostOf(up) + `",origin="` + up + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="200",upstream="host:` + hostOf(up) + `",origin="` + up + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="200",upstream="host:` + hostOf(other) + `",origin="` + other + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="404",upstream="host:` + hostOf(up) + `",origin="` + up + `"} 1`,
+		`maven_proxy_upstream_responses_total{code="503",upstream="host:` + hostOf(up) + `",origin="` + up + `"} 1`,
 		"maven_proxy_upstream_429_total 1",
 	} {
 		if !strings.Contains(text, want+"\n") {
@@ -85,7 +86,7 @@ func TestResponseMetricsAndCircuitBreakerLog(t *testing.T) {
 			continue
 		}
 		opened++
-		if event.Upstream != "source-0" || event.Origin != mirror || event.Status != http.StatusTooManyRequests ||
+		if event.Upstream != "host:"+hostOf(up) || event.Origin != mirror || event.Status != http.StatusTooManyRequests ||
 			!event.Opened || !event.ResumeAt.After(time.Now()) {
 			t.Errorf("unexpected log event: %+v", event)
 		}

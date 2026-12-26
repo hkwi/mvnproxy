@@ -15,7 +15,8 @@ not for the Nexus UI, API, or on-disk data format.
 
 - **Mirror-first Central.** Google’s Central mirror is tried first. A normal
   mirror 404 or 410 is cached, not retried against Central. The two official
-  Central hostnames share one cache and only one of them is a fetch candidate.
+  Central hostnames share one cache and cooldown. The requested hostname is
+  the origin fetch candidate; mvnproxy does not retry via the other name.
   A redirect from another configured repository to Central enters that same
   resolver, rather than bypassing the mirror or its cache.
 - **`Retry-After` circuit breaker.** When Central returns HTTP 429, mvnproxy
@@ -94,8 +95,10 @@ forwards the remaining path to that HTTPS origin. Use `mirrors` for fetch
 priority, `same_as` for equivalent hostnames, and `mounts` for extra
 client-facing paths. Use `maven_paths` for repository roots below a host
 root, such as `/maven2/`. An explicit `repo.maven.apache.org` entry replaces
-the built-in host options. Explicit mounts and legacy repositories take
-precedence over the built-in Nexus mount if they already own it.
+the built-in host options. An explicit mount can claim the built-in Nexus
+path. With `same_as`, both hostnames share settings, counters, and cache.
+An origin fetch still uses the hostname in the route, including the hostname
+associated with a custom mount or a redirect destination.
 
 Use `-config` with [config.example.json](config.example.json) as a starting
 point for server-wide options. `origin_concurrency` defaults to 16 in-flight
@@ -107,8 +110,10 @@ to one active request per connection. `queue_timeout` bounds waiting for
 an HTTP request slot, not waiting for a TCP connection.
 
 An explicit `listen` overrides the container default. Add `-check-config`
-to validate options without starting a listener. The legacy `upstreams`
-and `repositories` format still works.
+to validate options without starting a listener. Define origins only in
+`-origins`; `-config` is for server-wide settings. Config files containing
+`upstreams` or `repositories` are rejected. Register origins by hostname and
+use `mounts` for any client paths you want to keep.
 
 ## Operate the cache
 
@@ -120,8 +125,8 @@ and `repositories` format still works.
   records the origin and `resume_at` deadline, even when a fallback succeeds.
   `maven_proxy_upstream_responses_total{code,upstream,origin}` counts actual
   upstream responses, including redirect hops, but not requests skipped
-  during cooldown. The `upstream` label is the configured upstream name or
-  `host:<hostname>`; `origin` distinguishes the mirror from the origin server.
+  during cooldown. Hostnames sharing an instance use the same `upstream`
+  label. `origin` identifies the mirror or hostname actually contacted.
 - For comparison with Nexus Community Edition's Usage Center,
   `maven_proxy_repository_requests_24h` counts client requests to repository
   mounts, including cache hits and failed requests but excluding health,
@@ -138,14 +143,14 @@ and `repositories` format still works.
   default. The proxy requires evidence from the same upstream: a cached POM
   or a fresh version index listing the release. Other misses are cached
   for 5 minutes. This can delay discovery of a just-published release.
-- In legacy upstream configuration, `release_negative_ttl`,
-  `unverified_release_negative_ttl`, and `negative_ttl` tune these policies.
-  `known_absent` skips operator-defined path patterns entirely. Use
-  `include` and `exclude` to keep private coordinates off public sources.
-- Redirects to configured source URLs use their repository resolver.
-  Unmatched redirect destinations need an allowed origin. Upstream
-  credentials are never sent to another origin. The default outbound mode
-  is direct; use an upstream's `proxies` setting to opt into an egress proxy.
+- Set `release_negative_ttl`, `unverified_release_negative_ttl`, and
+  `negative_ttl` on an origin to tune these policies. `known_absent` skips
+  operator-defined path patterns. Use `include` and `exclude` to keep private
+  coordinates off public sources.
+- Redirects to registered hostnames use their own cache and mirrors. Other
+  destinations need to be allowed. Upstream credentials are only sent on
+  requests to the selected origin hostname, not to mirrors or cross-origin
+  redirect destinations. Outbound connections are direct unless `proxies` is set.
 - Use one cache directory per process. The disk cache evicts old entries by
   write time as it reaches its size or entry limit. Budget extra disk space
   for incomplete downloads (up to `max_fills × max_object_bytes`).
@@ -165,3 +170,6 @@ across repositories. A mirror-derived mutable response or miss can be
 checked against the configured origin before expiry; fixed-release hits
 and still-fresh origin-confirmed results are unaffected. Registration does
 not trigger a fetch on its own.
+
+Keep `cache_dir` on writable persistent storage to retain registrations in
+`eager-checks.json`.

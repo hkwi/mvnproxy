@@ -24,26 +24,39 @@ const route = "/repository/public/"
 
 func remote(t *testing.T, fn http.HandlerFunc) string {
 	t.Helper()
-	s := httptest.NewServer(fn)
+	s := httptest.NewTLSServer(fn)
 	t.Cleanup(s.Close)
 	return s.URL
 }
 
-func testConfig(t *testing.T, sources ...upstreamConfig) config {
+func hostOf(raw string) string { return strings.TrimPrefix(raw, "https://") }
+
+func testConfig(t *testing.T, primary string, options ...hostConfig) config {
 	t.Helper()
 	c := defaultConfig()
 	c.CacheDir = t.TempDir()
 	c.FetchTimeout = duration(4 * time.Second)
 	c.QueueTimeout = duration(150 * time.Millisecond)
-	c.Upstreams = make(map[string]upstreamConfig)
-	var names []string
-	for i, s := range sources {
-		name := "source-" + strconv.Itoa(i)
-		c.Upstreams[name] = s
-		names = append(names, name)
+	c.hosts = make(map[string]*hostConfig)
+	h := hostConfig{}
+	if len(options) != 0 {
+		h = options[0]
 	}
-	c.Repositories = map[string]repoConfig{"public": {Upstreams: names}}
+	if h.CAFile == "" {
+		s := httptest.NewTLSServer(nil)
+		s.Close()
+		h.CAFile = testHostCA(t, s)
+	}
+	if h.Mounts == nil {
+		h.Mounts = map[string]string{route: "/"}
+	}
+	c.hosts[hostOf(primary)] = &h
 	return c
+}
+
+func testOrigin(c config, raw, mount string, options hostConfig) {
+	options.Mounts = map[string]string{mount: "/"}
+	c.hosts[hostOf(raw)] = &options
 }
 
 func launch(t *testing.T, c config) (*proxy, string, *http.Client) {
@@ -51,6 +64,10 @@ func launch(t *testing.T, c config) (*proxy, string, *http.Client) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p, err := newProxy(ctx, c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if err := p.openStorage(); err != nil {
 		cancel()
 		t.Fatal(err)
 	}
@@ -115,7 +132,7 @@ func TestStreamingCoalescesAndPersists(t *testing.T) {
 		case <-r.Context().Done():
 		}
 	})
-	c := testConfig(t, upstreamConfig{URL: up + "/repo"})
+	c := testConfig(t, up, hostConfig{Mounts: map[string]string{route: "/repo/"}})
 	p, base, client := launch(t, c)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -156,25 +173,23 @@ func TestStreamingCoalescesAndPersists(t *testing.T) {
 	}
 }
 
-func TestRateLimitDoesNotRotateEgressOrMirrors(t *testing.T) {
+func TestRateLimitDoesNotRotateEgressOrAliases(t *testing.T) {
 	var a, b atomic.Int64
 	limited := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		a.Add(1)
 		w.Header().Set("Retry-After", "8")
 		w.WriteHeader(429)
 	})
-	unexpected := remote(t, func(w http.ResponseWriter, r *http.Request) {
+	unexpected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b.Add(1)
 		w.WriteHeader(404)
-	})
-	c := testConfig(t, upstreamConfig{
-		URL: "http://primary.invalid/maven2", Mirrors: []string{"http://mirror.invalid/repo"},
-		Proxies: []string{limited, unexpected},
-	})
-	c.Repositories["alias"] = c.Repositories["public"]
+	}))
+	defer unexpected.Close()
+	c := testConfig(t, limited, hostConfig{Proxies: []string{"direct", unexpected.URL}})
+	c.hosts["alias.invalid"] = &hostConfig{SameAs: hostOf(limited)}
 	_, base, client := launch(t, c)
-	for _, p := range []string{route + object, route + "other.jar", "/repository/alias/" + object} {
-		res := request(t, client, "GET", base+p, nil)
+	for _, path := range []string{route + object, route + "other.jar", "/alias.invalid/" + object} {
+		res := request(t, client, "GET", base+path, nil)
 		seconds, _ := strconv.Atoi(res.Header.Get("Retry-After"))
 		body(t, res, 429)
 		if seconds < 7 || seconds > 8 {
@@ -210,10 +225,9 @@ func TestRateLimitWithoutValidRetryAfterUsesUpstreamWait(t *testing.T) {
 			srv.StartTLS()
 			t.Cleanup(srv.Close)
 
-			c := testConfig(t, upstreamConfig{URL: srv.URL, CAFile: testHostCA(t, srv)})
+			c := testConfig(t, srv.URL, hostConfig{CAFile: testHostCA(t, srv)})
 			p, base, client := launch(t, c)
-			up := p.repositories["public"].upstreams[0]
-			tr := up.transports[0]
+			tr := p.hostNames.forHost(hostOf(srv.URL)).resolver.transports[0]
 			dial := tr.DialContext
 			tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 				select {
@@ -224,7 +238,7 @@ func TestRateLimitWithoutValidRetryAfterUsesUpstreamWait(t *testing.T) {
 				}
 			}
 			body(t, request(t, client, "HEAD", base+route+object, nil), 429)
-			until := p.origins[origin(up.endpoints[0].base)].deadline()
+			until := p.destinations[origin(httpsHost(hostOf(srv.URL)))].deadline()
 			select {
 			case responseTime := <-replied:
 				if got := until.Sub(responseTime); got < upstreamDelay/2 || got >= dialDelay {
@@ -238,27 +252,27 @@ func TestRateLimitWithoutValidRetryAfterUsesUpstreamWait(t *testing.T) {
 }
 
 func TestTransportFailureCanUseNextEgress(t *testing.T) {
-	var used atomic.Int64
-	broken := remote(t, func(w http.ResponseWriter, r *http.Request) {
+	var tried atomic.Int64
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tried.Add(1)
+		if r.Method != http.MethodConnect {
+			t.Errorf("expected a CONNECT to the HTTPS origin, got %s", r.Method)
+		}
 		conn, _, err := w.(http.Hijacker).Hijack()
 		if err != nil {
 			t.Error(err)
 			return
 		}
 		conn.Close()
-	})
-	egress := remote(t, func(w http.ResponseWriter, r *http.Request) {
-		used.Add(1)
-		if r.URL.Host != "origin.invalid" || r.URL.Path != "/central/"+object {
-			t.Errorf("wrong proxy target: %v", r.URL)
-		}
-		fmt.Fprint(w, "from proxy")
-	})
-	_, base, client := launch(t, testConfig(t, upstreamConfig{
-		URL: "http://origin.invalid/central", Proxies: []string{broken, egress},
 	}))
-	if got := body(t, request(t, client, "GET", base+route+object, nil), 200); got != "from proxy" || used.Load() != 1 {
-		t.Fatalf("egress failover returned %q, used %d", got, used.Load())
+	defer broken.Close()
+	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "from next egress")
+	})
+	c := testConfig(t, up, hostConfig{Proxies: []string{broken.URL, "direct"}})
+	_, base, client := launch(t, c)
+	if got := body(t, request(t, client, "GET", base+route+object, nil), 200); got != "from next egress" || tried.Load() != 1 {
+		t.Fatalf("egress failover returned %q, tried %d", got, tried.Load())
 	}
 }
 
@@ -275,7 +289,7 @@ func TestNegativeCacheOnlyAfterAuthoritativeMiss(t *testing.T) {
 		mirrors.Add(1)
 		w.WriteHeader(503)
 	})
-	c := testConfig(t, upstreamConfig{URL: primary, Mirrors: []string{mirror},
+	c := testConfig(t, primary, hostConfig{Mirrors: []string{hostOf(mirror)},
 		KnownAbsent: []string{`^org/example/widget/1/widget-1\.module$`}})
 	p, base, client := launch(t, c)
 	body(t, request(t, client, "GET", base+route+"org/example/widget/1/widget-1.module", nil), 404)
@@ -285,12 +299,16 @@ func TestNegativeCacheOnlyAfterAuthoritativeMiss(t *testing.T) {
 	for _, code := range []int{502, 404, 404} {
 		body(t, request(t, client, "GET", base+route+object, nil), code)
 	}
-	if misses.Load() != 2 || mirrors.Load() != 1 {
+	if misses.Load() != 2 || mirrors.Load() != 2 {
 		t.Fatalf("negative cache calls %d and %d", misses.Load(), mirrors.Load())
 	}
-	p.negative.add(p.repositories["public"].upstreams[0].negativeKey(object), time.Now().Add(-time.Second), false)
+	u := p.hostNames.forHost(hostOf(primary)).resolver
+	key := u.negativeKey(object)
+	a := p.negative.lookup(key, time.Now(), true)
+	a.Until = time.Now().Add(-time.Second)
+	p.negative.store(key, a, false)
 	body(t, request(t, client, "GET", base+route+object, nil), 404)
-	if misses.Load() != 3 || mirrors.Load() != 1 {
+	if misses.Load() != 3 || mirrors.Load() != 2 {
 		t.Fatal("expired negative cache entry did not refetch from the primary only")
 	}
 }
@@ -318,7 +336,15 @@ func TestRedirectSchedulesDestinationAndDoesNotForwardCredentials(t *testing.T) 
 		}
 		http.Redirect(w, r, dest+r.URL.Path+"?opaque=1", 302)
 	})
-	c := testConfig(t, upstreamConfig{URL: src, Concurrency: 4, RedirectOrigins: []string{dest}, BearerTokenEnv: "UP_TOKEN"})
+	mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("upstream auth leaked to a mirror")
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	c := testConfig(t, src, hostConfig{
+		Concurrency: 4, RedirectOrigins: []string{dest}, BearerTokenEnv: "UP_TOKEN", Mirrors: []string{hostOf(mirror)},
+	})
 	c.OriginConcurrent = 1
 	_, base, client := launch(t, c)
 	first := make(chan *http.Response, 1)
@@ -338,9 +364,9 @@ func TestRedirectSchedulesDestinationAndDoesNotForwardCredentials(t *testing.T) 
 	if got := body(t, <-first, 200); got != "redirected" || calls.Load() != 1 {
 		t.Fatalf("redirect result %q, destination called %d", got, calls.Load())
 	}
-	c.Upstreams["source-0"] = upstreamConfig{URL: src, BearerTokenEnv: "UP_TOKEN"}
+	c.hosts[hostOf(src)].RedirectOrigins = nil
 	_, base, client = launch(t, c)
-	body(t, request(t, client, "GET", base+route+object, nil), 502)
+	body(t, request(t, client, "GET", base+route+"uncached.jar", nil), 502)
 	if calls.Load() != 1 {
 		t.Fatal("a redirect reached an unlisted origin")
 	}
@@ -363,11 +389,9 @@ func TestStaleRevalidationAndCooldown(t *testing.T) {
 			w.WriteHeader(429)
 		}
 	})
-	c := testConfig(t, upstreamConfig{URL: up})
+	c := testConfig(t, up)
 	zero := duration(0)
-	repo := c.Repositories["public"]
-	repo.MetadataTTL = &zero
-	c.Repositories["public"] = repo
+	c.hosts[hostOf(up)].MetadataTTL = &zero
 	_, base, client := launch(t, c)
 	for i := range 4 {
 		r := request(t, client, "GET", base+route+"org/example/widget/maven-metadata.xml", nil)
@@ -391,7 +415,7 @@ func TestPartialDownloadIsNotCached(t *testing.T) {
 		}
 		fmt.Fprint(w, "abcdef")
 	})
-	_, base, client := launch(t, testConfig(t, upstreamConfig{URL: up}))
+	_, base, client := launch(t, testConfig(t, up))
 	r := request(t, client, "GET", base+route+object, nil)
 	if r.StatusCode == 200 {
 		if _, err := io.ReadAll(r.Body); err == nil {
@@ -420,7 +444,7 @@ func TestRetryAfterForms(t *testing.T) {
 }
 
 func TestConfigurationAndPublicPaths(t *testing.T) {
-	if _, err := readConfig(strings.NewReader(`{"unknown":true}`)); err == nil {
+	if _, err := decodeConfig(strings.NewReader(`{"unknown":true}`)); err == nil {
 		t.Fatal("unknown configuration accepted")
 	}
 	t.Setenv("CLIENT_TOKEN", "test-auth")
@@ -430,7 +454,7 @@ func TestConfigurationAndPublicPaths(t *testing.T) {
 		}
 		w.Header().Set("Content-Length", "100")
 	})
-	c := testConfig(t, upstreamConfig{URL: up})
+	c := testConfig(t, up)
 	c.ClientTokenEnv = "CLIENT_TOKEN"
 	_, base, client := launch(t, c)
 	auth := map[string]string{"Authorization": "Bearer test-auth"}
@@ -480,7 +504,7 @@ func TestHTTP2MultiplexesOneTLSConnection(t *testing.T) {
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c := testConfig(t, upstreamConfig{URL: s.URL, CAFile: ca})
+	c := testConfig(t, s.URL, hostConfig{CAFile: ca})
 	c.OriginTCPConns = 1
 	_, base, client := launch(t, c)
 	body(t, request(t, client, "GET", base+route+"warm.pom", nil), 200)
@@ -523,7 +547,7 @@ func TestMirrorFallbackAndCacheEviction(t *testing.T) {
 	mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, r.URL.Path)
 	})
-	c := testConfig(t, upstreamConfig{URL: src, Mirrors: []string{mirror}})
+	c := testConfig(t, mirror, hostConfig{Mirrors: []string{hostOf(src)}})
 	c.MaxEntries = 1
 	_, base, client := launch(t, c)
 	for _, p := range []string{"one.jar", "two.jar", "two.jar", "one.jar"} {

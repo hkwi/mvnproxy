@@ -63,7 +63,7 @@ func digest(s string) string {
 	return hex.EncodeToString(d[:])
 }
 
-func openCache(c config) (*diskCache, error) {
+func openCache(c serverConfig) (*diskCache, error) {
 	d := &diskCache{
 		dir: filepath.Join(c.CacheDir, "objects"), stage: filepath.Join(c.CacheDir, "staging"),
 		maxBytes: c.MaxCacheBytes, maxItems: c.MaxEntries, items: make(map[string]*list.Element),

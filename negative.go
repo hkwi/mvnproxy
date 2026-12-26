@@ -37,7 +37,7 @@ type negativeCache struct {
 	firstExpiry    time.Time
 }
 
-func openNegativeCache(c config, staging string, log *slog.Logger, m *metrics) (*negativeCache, error) {
+func openNegativeCache(c serverConfig, staging string, log *slog.Logger, m *metrics) (*negativeCache, error) {
 	n := &negativeCache{
 		dir: filepath.Join(c.CacheDir, "negative"), staging: staging, log: log, metrics: m,
 		limit: c.MaxNegative, items: make(map[string]*list.Element),

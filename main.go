@@ -29,15 +29,17 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configuration: %w", err)
 	}
-	if *check {
-		return nil
-	}
-
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	p, err := newProxy(ctx, c, log)
 	if err != nil {
+		return fmt.Errorf("configuration: %w", err)
+	}
+	if *check {
+		return nil
+	}
+	if err := p.openStorage(); err != nil {
 		return err
 	}
 	defer func() {
@@ -56,7 +58,7 @@ func run() error {
 	defer stop()
 	errs := make(chan error, 1)
 	go func() { errs <- server.ListenAndServe() }()
-	log.Info("maven cache proxy started", "listen", c.Listen, "repositories", len(c.Repositories))
+	log.Info("maven cache proxy started", "listen", c.Listen, "repositories", len(p.instances))
 
 	select {
 	case err := <-errs:
@@ -85,7 +87,7 @@ func loadConfig(server, hosts string) (config, error) {
 		f, err := os.Open(server)
 		switch {
 		case err == nil:
-			c, err = decodeConfig(f)
+			c.serverConfig, err = decodeConfig(f)
 			f.Close()
 			if err != nil {
 				return c, err
@@ -106,8 +108,6 @@ func loadConfig(server, hosts string) (config, error) {
 			return c, err
 		}
 	}
-	if err := c.addHosts(c.withBuiltinHosts(registered)); err != nil {
-		return c, err
-	}
-	return c, c.validate()
+	c.hosts = withBuiltinHosts(registered)
+	return c, nil
 }

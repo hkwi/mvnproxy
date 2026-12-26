@@ -16,11 +16,9 @@ const metadataObject = "org/example/widget/maven-metadata.xml"
 
 func eagerCheckConfig(t *testing.T, mirror, authority string) config {
 	t.Helper()
-	t.Setenv("TEST_FRESHNESS_ADMIN", "test-admin")
-	c := testConfig(t, upstreamConfig{ImmutableReleases: true, SourceURLs: []sourceURL{
-		{URL: mirror}, {URL: authority, Origin: true},
-	}})
-	c.AdminTokenEnv = "TEST_FRESHNESS_ADMIN"
+	t.Setenv("TEST_EAGER_ADMIN", "test-admin")
+	c := testConfig(t, authority, hostConfig{ImmutableReleases: true, Mirrors: []string{hostOf(mirror)}})
+	c.AdminTokenEnv = "TEST_EAGER_ADMIN"
 	return c
 }
 
@@ -70,9 +68,15 @@ func TestEagerChecksApplyAcrossRepositories(t *testing.T) {
 		}
 	})
 	c := eagerCheckConfig(t, mirror, authority)
-	c.Repositories["other"] = c.Repositories["public"]
-	t.Setenv("TEST_CLIENT_FRESHNESS", "test-client")
-	c.ClientTokenEnv = "TEST_CLIENT_FRESHNESS"
+	secondAuthority := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		originCalls.Add(1)
+		fmt.Fprint(w, "origin metadata")
+	})
+	testOrigin(c, secondAuthority, "/repository/other/", hostConfig{
+		CAFile: c.hosts[hostOf(authority)].CAFile, Mirrors: []string{hostOf(mirror)},
+	})
+	t.Setenv("TEST_EAGER_CLIENT", "test-client")
+	c.ClientTokenEnv = "TEST_EAGER_CLIENT"
 	p, base, client := launch(t, c)
 	get := func(path string, code int) string {
 		t.Helper()
@@ -110,8 +114,8 @@ func TestEagerChecksApplyAcrossRepositories(t *testing.T) {
 	if mirrorCalls.Load() != 8 || originCalls.Load() != 5 {
 		t.Fatalf("mirror=%d origin=%d", mirrorCalls.Load(), originCalls.Load())
 	}
-	repo := p.repositories["public"]
-	u := repo.upstreams[0]
+	repo := p.hostNames.forHost(hostOf(authority)).resolver
+	u := repo
 	if a := p.negative.lookup(u.negativeKey(missing), time.Now(), true); a.Endpoint != u.authority.id {
 		t.Fatal("negative cache was not confirmed by the origin")
 	}
@@ -135,31 +139,14 @@ func TestEagerChecksApplyAcrossRepositories(t *testing.T) {
 	}
 }
 
-func TestEagerChecksLoadOldRegistrationsWithoutRepository(t *testing.T) {
+func TestEagerChecksRejectRepositoryInStoredRules(t *testing.T) {
 	dir := t.TempDir()
-	const old = `[{"repository":"public","artifact_id":"widget"},{"repository":"other","artifact_id":"widget"}]`
-	if err := os.WriteFile(filepath.Join(dir, "freshness.json"), []byte(old), 0600); err != nil {
+	const old = `[{"repository":"public","artifact_id":"widget"}]`
+	if err := os.WriteFile(filepath.Join(dir, "eager-checks.json"), []byte(old), 0600); err != nil {
 		t.Fatal(err)
 	}
-	reg, err := openEagerCheckRegistry(dir, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rules := reg.list(); len(rules) != 1 || rules[0] != (eagerCheck{ArtifactID: "widget"}) {
-		t.Fatalf("old registrations were not merged: %+v", rules)
-	}
-	if !reg.matches(classifyMavenPath(object)) {
-		t.Fatal("old registration did not match the artifact")
-	}
-	if err := reg.change(eagerCheck{ArtifactID: "widget"}, false); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := openEagerCheckRegistry(dir, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reopened.list()) != 0 {
-		t.Fatal("removed registration returned after reopening")
+	if _, err := openEagerCheckRegistry(dir, dir); err == nil || !strings.Contains(err.Error(), `unknown field "repository"`) {
+		t.Fatalf("expected the obsolete repository field to be rejected, got %v", err)
 	}
 }
 
@@ -178,10 +165,10 @@ func TestExpiryRechecksTheRequestedFileAtOrigin(t *testing.T) {
 	})
 	p, base, client := launch(t, eagerCheckConfig(t, mirror, authority))
 	body(t, request(t, client, "GET", base+route+object, nil), 404)
-	u := p.repositories["public"].upstreams[0]
+	u := p.hostNames.forHost(hostOf(authority)).resolver
 	key := u.negativeKey(object)
 	a := p.negative.lookup(key, time.Now(), true)
-	if a.Endpoint != u.endpoints[0].id {
+	if a.Endpoint != u.mirrors[0].id {
 		t.Fatal("first miss was not mirror-confirmed")
 	}
 	a.Until = time.Now().Add(-time.Second)
@@ -223,23 +210,21 @@ func TestMetadataRevalidationUsesOnlyOriginValidators(t *testing.T) {
 		}
 	})
 	c := eagerCheckConfig(t, mirror, authority)
-	r := c.Repositories["public"]
 	zero := duration(0)
-	r.MetadataTTL = &zero
-	c.Repositories["public"] = r
+	c.hosts[hostOf(authority)].MetadataTTL = &zero
 	p, base, client := launch(t, c)
 	for _, want := range []string{"mirror metadata", "origin metadata", "origin metadata"} {
 		if got := body(t, request(t, client, "GET", base+route+metadataObject, nil), 200); got != want {
 			t.Fatalf("got %q, want %q", got, want)
 		}
 	}
-	repo := p.repositories["public"]
+	repo := p.hostNames.forHost(hostOf(authority)).resolver
 	e := p.open(repo.objectKey(metadataObject))
 	if e.file == nil {
 		t.Fatal("metadata was not cached")
 	}
 	e.file.Close()
-	if e.meta.Endpoint != repo.upstreams[0].authority.id || mirrored.Load() != 1 || checked.Load() != 2 {
+	if e.meta.Endpoint != repo.authority.id || mirrored.Load() != 1 || checked.Load() != 2 {
 		t.Fatalf("mirror=%d origin=%d, endpoint=%q", mirrored.Load(), checked.Load(), e.meta.Endpoint)
 	}
 }

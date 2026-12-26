@@ -12,7 +12,7 @@ type negativePolicy struct {
 	unverifiedSet                   bool
 }
 
-func newNegativePolicy(c upstreamConfig) negativePolicy {
+func newNegativePolicy(c hostConfig) negativePolicy {
 	ordinary := ttl(c.NegativeTTL, 5*time.Minute)
 	return negativePolicy{
 		ordinary:      ordinary,
@@ -22,18 +22,18 @@ func newNegativePolicy(c upstreamConfig) negativePolicy {
 	}
 }
 
-func (u *upstream) negativeKey(object string) string {
-	return digest(u.negativeScope + "\x00" + object)
+func (u *originResolver) negativeKey(object string) string {
+	return digest(u.cacheKey + "\x00" + object)
 }
 
-func (p *proxy) rememberMiss(r repository, u *upstream, object, key, endpoint string) {
-	policy := u.negative
+func (p *proxy) rememberMiss(r *originResolver, object, key, endpoint string) {
+	policy := r.negative
 	if policy.ordinary <= 0 {
 		return
 	}
 	life, durable := policy.ordinary, false
 	if m := r.mavenPath(object); m.kind == mavenRelease && (policy.published > 0 || policy.unverifiedSet) {
-		if p.hasReleaseEvidence(r, u, m) {
+		if p.hasReleaseEvidence(r, m) {
 			if policy.published > 0 {
 				life, durable = policy.published, true
 			}
@@ -50,7 +50,7 @@ func (p *proxy) rememberMiss(r repository, u *upstream, object, key, endpoint st
 	p.negative.store(key, absence{Until: time.Now().Add(life), Endpoint: endpoint}, durable)
 }
 
-func (p *proxy) hasReleaseEvidence(r repository, u *upstream, m mavenPath) bool {
+func (p *proxy) hasReleaseEvidence(r *originResolver, m mavenPath) bool {
 	c := m.release
 	var pom struct {
 		XMLName  xml.Name `xml:"project"`
@@ -62,7 +62,7 @@ func (p *proxy) hasReleaseEvidence(r repository, u *upstream, m mavenPath) bool 
 			Version string `xml:"version"`
 		} `xml:"parent"`
 	}
-	if p.readReleaseEvidence(r, u, m.base+c.pomPath(), 0, &pom) {
+	if p.readReleaseEvidence(r, m.base+c.pomPath(), 0, &pom) {
 		if pom.Group == "" {
 			pom.Group = pom.Parent.Group
 		}
@@ -80,7 +80,7 @@ func (p *proxy) hasReleaseEvidence(r repository, u *upstream, m mavenPath) bool 
 		Artifact string   `xml:"artifactId"`
 		Versions []string `xml:"versioning>versions>version"`
 	}
-	if r.metadataTTL <= 0 || !p.readReleaseEvidence(r, u, m.base+c.metadataPath(), r.metadataTTL, &metadata) ||
+	if r.metadataTTL <= 0 || !p.readReleaseEvidence(r, m.base+c.metadataPath(), r.metadataTTL, &metadata) ||
 		strings.TrimSpace(metadata.Group) != c.groupID() || strings.TrimSpace(metadata.Artifact) != c.artifact {
 		return false
 	}
@@ -92,15 +92,15 @@ func (p *proxy) hasReleaseEvidence(r repository, u *upstream, m mavenPath) bool 
 	return false
 }
 
-func (p *proxy) readReleaseEvidence(r repository, u *upstream, object string, freshness time.Duration, dest any) bool {
+func (p *proxy) readReleaseEvidence(r *originResolver, object string, maxAge time.Duration, dest any) bool {
 	entry, err := p.cache.open(r.objectKey(object))
 	if err != nil {
 		return false
 	}
 	defer entry.file.Close()
 	const maxEvidenceBytes = 1 << 20
-	if entry.meta.Source != u.name || !r.accepts(entry.meta) || entry.meta.Length < 1 || entry.meta.Length > maxEvidenceBytes ||
-		freshness > 0 && !isFresh(entry.meta, freshness) {
+	if !r.accepts(entry.meta) || entry.meta.Length < 1 || entry.meta.Length > maxEvidenceBytes ||
+		maxAge > 0 && !isFresh(entry.meta, maxAge) {
 		return false
 	}
 	data, err := io.ReadAll(io.NewSectionReader(entry.file, headerSize, entry.meta.Length))

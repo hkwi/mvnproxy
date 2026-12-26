@@ -6,7 +6,7 @@ import (
 )
 
 func TestMavenPathClasses(t *testing.T) {
-	r := repository{releaseTTL: time.Hour, metadataTTL: time.Minute, snapshotTTL: time.Second}
+	r := originResolver{releaseTTL: time.Hour, metadataTTL: time.Minute, snapshotTTL: time.Second}
 	for _, tc := range []struct {
 		path string
 		kind mavenPathKind

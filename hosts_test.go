@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -47,10 +50,17 @@ func testHostsConfig(t *testing.T, opts map[string]hostConfig, dir string) confi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.addHosts(hosts); err != nil {
+	c.hosts = hosts
+	return c
+}
+
+func testHostRoutes(t *testing.T, c config) (clientMounts, originNames) {
+	t.Helper()
+	routes, err := compileOrigins(c.serverConfig, c.hosts)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return c
+	return routes.mounts, routes.names
 }
 
 func TestHostEntriesShareCacheAndMirrorAtOriginLevel(t *testing.T) {
@@ -109,11 +119,8 @@ func TestHostEntriesShareCacheAndMirrorAtOriginLevel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	upstreamRoutes, err := compileRepositoryURLs(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, matched := upstreamRoutes.lookup(mirrorURL); matched {
+	_, upstreamRoutes := testHostRoutes(t, c)
+	if _, matched := upstreamRoutes.redirect(mirrorURL); matched {
 		t.Fatal("configuring a mirror also registered it as an origin")
 	}
 	p, base, client := launch(t, c)
@@ -168,6 +175,62 @@ func TestOriginFileCanBeUsedWithoutServerConfig(t *testing.T) {
 	}
 }
 
+func TestNamesShareStateButFetchUsingTheRequestedName(t *testing.T) {
+	var firstCalls, secondCalls atomic.Int64
+	firstSrv, first := tlsHost(t, func(w http.ResponseWriter, r *http.Request) {
+		firstCalls.Add(1)
+		if r.URL.Path != "/first.jar" {
+			t.Errorf("unexpected request at the first name: %s", r.URL.Path)
+		}
+		fmt.Fprint(w, "first")
+	})
+	secondSrv, second := tlsHost(t, func(w http.ResponseWriter, r *http.Request) {
+		secondCalls.Add(1)
+		switch r.URL.Path {
+		case "/second.jar":
+			fmt.Fprint(w, "second")
+		case "/missing.jar":
+			w.WriteHeader(http.StatusNotFound)
+		case "/limited.jar":
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			t.Errorf("unexpected request at the second name: %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	})
+	c := testHostsConfig(t, map[string]hostConfig{
+		first:  {CAFile: testHostCA(t, firstSrv, secondSrv)},
+		second: {SameAs: first},
+	}, t.TempDir())
+	p, base, client := launch(t, c)
+	a, b := p.hostNames.forHost(first), p.hostNames.forHost(second)
+	if a.resolver != b.resolver || a.name == b.name || len(p.instances) != 1 {
+		t.Fatal("the two names must refer to one instance")
+	}
+	get := func(host, object string, status int) (*http.Response, string) {
+		t.Helper()
+		res := request(t, client, "GET", base+"/"+host+"/"+object, nil)
+		return res, body(t, res, status)
+	}
+	if _, got := get(first, "first.jar", 200); got != "first" {
+		t.Fatal(got)
+	}
+	if _, got := get(second, "second.jar", 200); got != "second" {
+		t.Fatal(got)
+	}
+	if hit, got := get(first, "second.jar", 200); got != "second" || hit.Header.Get("X-Cache") != "HIT" {
+		t.Fatalf("expected a shared cache hit, got %q with %q", got, hit.Header.Get("X-Cache"))
+	}
+	get(second, "missing.jar", 404)
+	get(first, "missing.jar", 404)
+	get(second, "limited.jar", 429)
+	get(first, "uncached.jar", 429)
+	if firstCalls.Load() != 1 || secondCalls.Load() != 3 {
+		t.Fatalf("unexpected origin requests: first=%d second=%d", firstCalls.Load(), secondCalls.Load())
+	}
+}
+
 func TestAddingHostMountAndMirrorPreservesOriginCache(t *testing.T) {
 	var originCalls atomic.Int64
 	originSrv, host := tlsHost(t, func(w http.ResponseWriter, r *http.Request) {
@@ -195,6 +258,12 @@ func TestHostConfigRejectsInvalidOriginsAndMounts(t *testing.T) {
 	for _, tc := range []struct{ json, diagnostic string }{
 		{`{"domain.invalid":{"same_as":"missing.invalid"}}`, "unknown same_as"},
 		{`{"a.invalid":{"same_as":"b.invalid"},"b.invalid":{"same_as":"a.invalid"}}`, "cycle"},
+		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","negative_ttl":"0s"}}`, "cannot be combined"},
+		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","immutable_releases":false}}`, "cannot be combined"},
+		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","mirrors":[]}}`, "cannot be combined"},
+		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","concurrency":0}}`, "cannot be combined"},
+		{`{"a.invalid":{"source_urls":[]}}`, "unknown field"},
+		{`{"a.invalid":{"upstreams":[]}}`, "unknown field"},
 		{`{"a.invalid":{},"b.invalid":{"same_as":"a.invalid","mirrors":["c.invalid"]}}`, "cannot be combined"},
 		{`{"https://domain.invalid":{}}`, "invalid origin"},
 		{`{"a.invalid":{"mirrors":["b.invalid"]},"b.invalid":{"same_as":"a.invalid"}}`, "equivalent mirror"},
@@ -206,10 +275,8 @@ func TestHostConfigRejectsInvalidOriginsAndMounts(t *testing.T) {
 		c := defaultConfig()
 		hosts, err := readHosts(strings.NewReader(tc.json))
 		if err == nil {
-			err = c.addHosts(hosts)
-		}
-		if err == nil {
-			err = c.validate()
+			c.hosts = hosts
+			_, err = newProxy(context.Background(), c, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		}
 		if err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
 			t.Errorf("configuration %s: got %v; want %q", tc.json, err, tc.diagnostic)

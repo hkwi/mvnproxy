@@ -103,7 +103,7 @@ func (f *fill) complete(fail failure) {
 	f.wake()
 }
 
-func (p *proxy) join(r repository, object, key string) (*fill, bool) {
+func (p *proxy) join(host originHost, object, key string) (*fill, bool) {
 	p.fillsMu.Lock()
 	defer p.fillsMu.Unlock()
 	if f := p.fills[key]; f != nil {
@@ -121,7 +121,7 @@ func (p *proxy) join(r repository, object, key string) (*fill, bool) {
 	p.workers.Add(1)
 	go func() {
 		defer p.workers.Done()
-		fail := p.runFill(f, r, object, key)
+		fail := p.runFill(f, host, object, key)
 		p.fillsMu.Lock()
 		f.complete(fail)
 		for _, k := range f.keys {
@@ -134,13 +134,14 @@ func (p *proxy) join(r repository, object, key string) (*fill, bool) {
 	return f, false
 }
 
-func (p *proxy) runFill(f *fill, r repository, object, key string) failure {
+func (p *proxy) runFill(f *fill, host originHost, object, key string) failure {
 	ctx, cancel := context.WithTimeout(p.ctx, time.Duration(p.FetchTimeout))
 	defer cancel()
-	return p.fillRepository(ctx, f, r, object, key, p.MaxRedirects)
+	return p.fillOrigin(ctx, f, host, object, key, p.MaxRedirects)
 }
 
-func (p *proxy) fillRepository(ctx context.Context, f *fill, r repository, object, key string, budget int) failure {
+func (p *proxy) fillOrigin(ctx context.Context, f *fill, host originHost, object, key string, budget int) failure {
+	r := host.resolver
 	old := p.openFor(r, key)
 	if old.file != nil {
 		if p.usePositive(r, object, old.meta) {
@@ -157,7 +158,7 @@ func (p *proxy) fillRepository(ctx context.Context, f *fill, r repository, objec
 	if old.file != nil {
 		oldMeta = &old.meta
 	}
-	result := p.resolve(ctx, r, object, http.MethodGet, oldMeta, budget)
+	result := p.resolve(ctx, host, object, http.MethodGet, oldMeta, budget)
 	if next := result.redirect; next != nil {
 		return p.fillRedirect(ctx, f, next, budget-next.hops)
 	}
@@ -222,18 +223,12 @@ func (p *proxy) fillRepository(ctx context.Context, f *fill, r repository, objec
 			p.log.Error("cache invalidation failed", "key", key, "error", err)
 		}
 	}
-	for _, u := range r.upstreams {
-		if result.source == u.name {
-			p.negative.forget(u.negativeKey(object))
-			break
-		}
-	}
+	p.negative.forget(r.negativeKey(object))
 	return failure{}
 }
 
 func (p *proxy) fillRedirect(ctx context.Context, f *fill, next *redirectedObject, budget int) failure {
-	r := p.repositories[next.repository]
-	key := r.objectKey(next.path)
+	key := next.host.resolver.objectKey(next.path)
 	p.fillsMu.Lock()
 	if target := p.fills[key]; target != nil {
 		// Register links under fillsMu so two fills cannot link to each other.
@@ -253,7 +248,7 @@ func (p *proxy) fillRedirect(ctx context.Context, f *fill, next *redirectedObjec
 	p.fills[key] = f
 	f.keys = append(f.keys, key)
 	p.fillsMu.Unlock()
-	return p.fillRepository(ctx, f, r, next.path, key, budget)
+	return p.fillOrigin(ctx, f, next.host, next.path, key, budget)
 }
 
 func hasDirective(value string, names ...string) bool {

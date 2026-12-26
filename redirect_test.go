@@ -9,27 +9,17 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 const portalRoute = "/repository/gradle-plugins/"
 
-func routeConfig(t *testing.T, portal, canonical, preferred string, fallback bool) config {
+func routeConfig(t *testing.T, portal, canonical, preferred string) config {
 	t.Helper()
-	sources := []upstreamConfig{{URL: preferred + "/mirror"}}
-	if fallback {
-		sources = []upstreamConfig{{
-			SourceURLs: []sourceURL{{URL: preferred + "/mirror"}, {URL: canonical + "/maven2"}},
-		}}
-	}
-	c := testConfig(t, sources...)
-	c.Upstreams["portal"] = upstreamConfig{URL: portal}
-	if !fallback {
-		r := c.Repositories["public"]
-		r.LegacySourceURLs = []string{canonical + "/maven2"}
-		c.Repositories["public"] = r
-	}
-	c.Repositories["gradle-plugins"] = repoConfig{Upstreams: []string{"portal"}}
+	c := testConfig(t, canonical, hostConfig{
+		Mirrors: []string{hostOf(preferred)}, Mounts: map[string]string{route: "/maven2/"},
+		MavenPaths: []string{"/maven2/"},
+	})
+	testOrigin(c, portal, portalRoute, hostConfig{CAFile: c.hosts[hostOf(canonical)].CAFile})
 	return c
 }
 
@@ -41,7 +31,7 @@ func TestRoutedRedirectUsesCanonicalCacheAndMirror(t *testing.T) {
 	})
 	preferred := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		mirrors.Add(1)
-		if r.URL.Path != "/mirror/"+object {
+		if r.URL.Path != "/maven2/"+object {
 			t.Errorf("mirror received path %q", r.URL.Path)
 		}
 		if r.Header.Get("Authorization") != "" {
@@ -57,10 +47,8 @@ func TestRoutedRedirectUsesCanonicalCacheAndMirror(t *testing.T) {
 		}
 		http.Redirect(w, r, canonical+"/maven2/"+object, 302)
 	})
-	c := routeConfig(t, portal, canonical, preferred, true)
-	u := c.Upstreams["portal"]
-	u.BearerTokenEnv = "TEST_PORTAL_TOKEN"
-	c.Upstreams["portal"] = u
+	c := routeConfig(t, portal, canonical, preferred)
+	c.hosts[hostOf(portal)].BearerTokenEnv = "TEST_PORTAL_TOKEN"
 	p, base, client := launch(t, c)
 
 	alias := "a/redirect/source/1/source-1.jar"
@@ -78,7 +66,7 @@ func TestRoutedRedirectUsesCanonicalCacheAndMirror(t *testing.T) {
 	if raw.Load() != 0 || mirrors.Load() != 1 || portals.Load() != 2 || p.metrics.routedRedirects.Load() != 2 {
 		t.Fatalf("raw=%d mirror=%d portal=%d routed=%d", raw.Load(), mirrors.Load(), portals.Load(), p.metrics.routedRedirects.Load())
 	}
-	key := p.repositories["gradle-plugins"].objectKey(alias)
+	key := p.hostNames.forHost(hostOf(portal)).resolver.objectKey(alias)
 	if entry := p.open(key); entry.file != nil {
 		entry.file.Close()
 		t.Fatal("routed content was stored under the alias")
@@ -109,7 +97,7 @@ func TestRoutedRedirectCoalescesCanonicalFill(t *testing.T) {
 			portal := remote(t, func(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, canonical+"/maven2/"+object, 302)
 			})
-			c := routeConfig(t, portal, canonical, preferred, false)
+			c := routeConfig(t, portal, canonical, preferred)
 			first, second := route, portalRoute
 			if portalFirst {
 				first, second = portalRoute, route
@@ -157,8 +145,11 @@ func TestRoutedRedirectUsesCanonicalFailurePolicy(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			var calls atomic.Int64
 			canonical := remote(t, func(w http.ResponseWriter, r *http.Request) {
-				t.Error("redirect bypassed configured mirror")
-				w.WriteHeader(500)
+				if status != 429 || calls.Load() != 1 {
+					t.Error("redirect bypassed configured mirror")
+				}
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(429)
 			})
 			preferred := remote(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -170,12 +161,7 @@ func TestRoutedRedirectUsesCanonicalFailurePolicy(t *testing.T) {
 			portal := remote(t, func(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, canonical+"/maven2/"+object, 302)
 			})
-			c := routeConfig(t, portal, canonical, preferred, false)
-			if status == 429 {
-				c.Upstreams["source-0"] = upstreamConfig{
-					URL: preferred + "/mirror", Mirrors: []string{canonical + "/maven2"},
-				}
-			}
+			c := routeConfig(t, portal, canonical, preferred)
 			_, base, client := launch(t, c)
 			for _, prefix := range []string{portalRoute, route, portalRoute} {
 				res := request(t, client, "GET", base+prefix+object, nil)
@@ -203,57 +189,46 @@ func TestRedirectRouteRejectsQueryEvenWhenOriginIsAllowed(t *testing.T) {
 	portal := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, canonical+"/maven2/"+object+"?opaque=1", 302)
 	})
-	c := routeConfig(t, portal, canonical, preferred, false)
-	u := c.Upstreams["portal"]
-	u.RedirectOrigins = []string{canonical}
-	c.Upstreams["portal"] = u
+	c := routeConfig(t, portal, canonical, preferred)
+	c.hosts[hostOf(portal)].RedirectOrigins = []string{canonical}
 	_, base, client := launch(t, c)
 	body(t, request(t, client, "GET", base+portalRoute+object, nil), 502)
 }
 
-func TestRepositoryURLResolution(t *testing.T) {
-	c := testConfig(t, upstreamConfig{
-		URL: "https://canonical.invalid/maven2", Mirrors: []string{"https://preferred.invalid/m2"},
-	})
-	c.Repositories["other"] = repoConfig{
-		Upstreams:        c.Repositories["public"].Upstreams,
-		LegacySourceURLs: []string{"https://canonical.invalid/maven2/nested/"},
+func TestOriginURLResolution(t *testing.T) {
+	c := defaultConfig()
+	c.hosts = map[string]*hostConfig{
+		"canonical.invalid": {Mirrors: []string{"preferred.invalid"}},
+		"alias.invalid":     {SameAs: "canonical.invalid"},
+		"other.invalid:444": {},
 	}
-	public := c.Repositories["public"]
-	public.LegacySourceURLs = []string{"https://canonical.invalid/maven2"}
-	c.Repositories["public"] = public
-	urls, err := compileRepositoryURLs(c)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, urls := testHostRoutes(t, c)
 	for _, tc := range []struct {
-		url, repo, path string
+		url, name, path string
 		matched         bool
 	}{
-		{"https://canonical.invalid/maven2/item.jar", "public", "item.jar", true},
-		{"https://canonical.invalid:443/maven2/nested/a.jar", "other", "a.jar", true},
-		{"https://preferred.invalid/m2/item.jar", "", "", true}, // ambiguous
-		{"https://canonical.invalid/maven2-elsewhere/item.jar", "", "", false},
-		{"https://canonical.invalid:444/maven2/item.jar", "", "", false},
+		{"https://canonical.invalid/maven2/item.jar", "canonical.invalid", "maven2/item.jar", true},
+		{"https://canonical.invalid:443/other/a.jar", "canonical.invalid", "other/a.jar", true},
+		{"https://alias.invalid/maven2/item.jar", "alias.invalid", "maven2/item.jar", true},
+		{"https://preferred.invalid/m2/item.jar", "", "", false},
+		{"https://canonical.invalid:444/maven2/a.jar", "", "", false},
+		{"https://other.invalid:444/maven2/item.jar", "other.invalid:444", "maven2/item.jar", true},
 		{"https://canonical.invalid/maven2/a%2Fb.jar", "", "", true},
 	} {
 		loc, err := url.Parse(tc.url)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dest, matched := urls.lookup(loc)
+		dest, matched := urls.redirect(loc)
 		if dest == nil {
 			dest = &redirectedObject{}
 		}
-		if matched != tc.matched || dest.repository != tc.repo || dest.path != tc.path {
+		if matched != tc.matched || dest.host.name != tc.name || dest.path != tc.path {
 			t.Errorf("%s: routed to %+v (matched=%v)", tc.url, dest, matched)
 		}
 	}
-	other := c.Repositories["other"]
-	other.LegacySourceURLs = append(other.LegacySourceURLs, public.LegacySourceURLs...)
-	c.Repositories["other"] = other
-	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "claimed") {
-		t.Fatalf("conflicting URL ownership accepted: %v", err)
+	if urls.forHost("alias.invalid").resolver != urls.forHost("canonical.invalid").resolver {
+		t.Fatal("the registered names do not share an origin instance")
 	}
 }
 
@@ -272,9 +247,8 @@ func TestRedirectLoopAcrossRepositories(t *testing.T) {
 		http.Redirect(w, r, urlA+r.URL.Path, 302)
 	})
 	close(ready)
-	c := testConfig(t, upstreamConfig{URL: urlA}, upstreamConfig{URL: urlB})
-	c.Repositories["public"] = repoConfig{Upstreams: []string{"source-0"}}
-	c.Repositories["second"] = repoConfig{Upstreams: []string{"source-1"}}
+	c := testConfig(t, urlA)
+	testOrigin(c, urlB, "/repository/second/", hostConfig{CAFile: c.hosts[hostOf(urlA)].CAFile})
 	_, base, client := launch(t, c)
 	for _, method := range []string{"GET", "HEAD"} {
 		body(t, request(t, client, method, base+route+object, nil), 502)
@@ -301,9 +275,8 @@ func TestRedirectLoopBetweenConcurrentFills(t *testing.T) {
 	urlA = remote(t, func(w http.ResponseWriter, r *http.Request) { <-ready; redirect(w, r, urlB) })
 	urlB = remote(t, func(w http.ResponseWriter, r *http.Request) { <-ready; redirect(w, r, urlA) })
 	close(ready)
-	c := testConfig(t, upstreamConfig{URL: urlA}, upstreamConfig{URL: urlB})
-	c.Repositories["public"] = repoConfig{Upstreams: []string{"source-0"}}
-	c.Repositories["second"] = repoConfig{Upstreams: []string{"source-1"}}
+	c := testConfig(t, urlA)
+	testOrigin(c, urlB, "/repository/second/", hostConfig{CAFile: c.hosts[hostOf(urlA)].CAFile})
 	_, base, client := launch(t, c)
 	results := make(chan error, 2)
 	for _, prefix := range []string{route, "/repository/second/"} {
@@ -340,10 +313,10 @@ func TestRepositoryRedirectsShareHopBudget(t *testing.T) {
 	first := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, middle+r.URL.Path, 302)
 	})
-	c := testConfig(t, upstreamConfig{URL: first}, upstreamConfig{URL: middle}, upstreamConfig{URL: last})
-	c.Repositories["public"] = repoConfig{Upstreams: []string{"source-0"}}
-	c.Repositories["middle"] = repoConfig{Upstreams: []string{"source-1"}}
-	c.Repositories["last"] = repoConfig{Upstreams: []string{"source-2"}}
+	c := testConfig(t, first)
+	ca := c.hosts[hostOf(first)].CAFile
+	testOrigin(c, middle, "/repository/middle/", hostConfig{CAFile: ca})
+	testOrigin(c, last, "/repository/last/", hostConfig{CAFile: ca})
 	c.MaxRedirects = 1
 	_, base, client := launch(t, c)
 	body(t, request(t, client, "GET", base+route+object, nil), 502)
@@ -358,139 +331,73 @@ func TestRepositoryRedirectsShareHopBudget(t *testing.T) {
 	}
 }
 
-func TestOrderedSourceURLsPreserveEquivalentCache(t *testing.T) {
-	var primaryCalls atomic.Int64
-	primary := remote(t, func(w http.ResponseWriter, r *http.Request) {
-		primaryCalls.Add(1)
-		fmt.Fprint(w, "legacy cached")
-	})
-	secondary := remote(t, func(w http.ResponseWriter, r *http.Request) {
-		t.Error("missed cache and contacted fallback")
-		w.WriteHeader(502)
-	})
-	c := testConfig(t, upstreamConfig{URL: primary, Mirrors: []string{secondary}})
-	before, base, client := launch(t, c)
-	body(t, request(t, client, "GET", base+route+object, nil), 200)
-	c.Upstreams["source-0"] = upstreamConfig{SourceURLs: []sourceURL{
-		{URL: primary, Aliases: []string{"https://equivalent.invalid/m2"}},
-		{URL: secondary},
-	}}
-	after, base, client := launch(t, c)
-	oldUp := before.repositories["public"].upstreams[0]
-	newUp := after.repositories["public"].upstreams[0]
-	if oldUp.negativeKey(object) != newUp.negativeKey(object) {
-		t.Fatal("changing only source URL syntax discarded negative cache identity")
-	}
-	res := request(t, client, "GET", base+route+object, nil)
-	if got := body(t, res, 200); got != "legacy cached" || res.Header.Get("X-Cache") != "HIT" {
-		t.Fatalf("migrated cache returned %q with headers %v", got, res.Header)
-	}
-	if primaryCalls.Load() != 1 {
-		t.Fatalf("migration fetched %d times", primaryCalls.Load())
-	}
-}
-
-func TestRejectsMixedOrEmptySourceURLs(t *testing.T) {
-	for _, source := range []upstreamConfig{
-		{SourceURLs: []sourceURL{}},
-		{SourceURLs: []sourceURL{{URL: "https://first.invalid/m2"}}, URL: "https://second.invalid/m2"},
-		{SourceURLs: []sourceURL{{URL: "https://first.invalid/m2"}}, PreferMirrors: true},
-	} {
-		if err := testConfig(t, source).validate(); err == nil || !strings.Contains(err.Error(), "source_urls") {
-			t.Errorf("invalid source configuration accepted: %+v, err=%v", source, err)
-		}
-	}
-}
-
-func TestSourceURLAliasesAndMirrorOrder(t *testing.T) {
+func TestRedirectPreservesTheRequestedOriginName(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		mirrorStatus   int
-		wantStatus     int
-		canonicalCalls int64
+		name         string
+		mirrorStatus int
+		wantStatus   int
+		wantOrigin   bool
+		useOtherName bool
 	}{
-		{"mirror hit", 200, 200, 0},
-		{"mirror miss", 404, 404, 0},
-		{"mirror unavailable", 503, 200, 1},
-		{"mirror redirects to alias", 302, 200, 1},
+		{"mirror hit", 200, 200, false, true},
+		{"mirror miss", 404, 404, false, true},
+		{"mirror unavailable", 503, 200, true, true},
+		{"mirror redirects to requested host", 302, 200, true, true},
+		{"mirror redirects to another name", 302, 200, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var mirrorCalls, canonicalCalls atomic.Int64
-			alias := remote(t, func(w http.ResponseWriter, r *http.Request) {
-				t.Error("made a request to a redirect-only alias")
-				w.WriteHeader(500)
-			})
+			var mirrorCalls, firstCalls, otherCalls atomic.Int64
+			authority := func(calls *atomic.Int64) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					if mirrorCalls.Load() != 1 || r.URL.Path != "/maven2/"+object {
+						t.Errorf("origin contacted out of order or with wrong path: %s", r.URL.Path)
+					}
+					fmt.Fprint(w, "from origin")
+				}
+			}
+			first := remote(t, authority(&firstCalls))
+			other := remote(t, authority(&otherCalls))
 			mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || r.URL.Path != "/mirror/"+object {
+				if r.Method != http.MethodGet || r.URL.Path != "/maven2/"+object {
 					t.Errorf("unexpected mirror request: %s %s", r.Method, r.URL.Path)
 				}
-				if mirrorCalls.Add(1) > 1 && tc.mirrorStatus == 404 {
-					fmt.Fprint(w, "now on mirror")
-					return
-				}
+				mirrorCalls.Add(1)
 				if tc.mirrorStatus == 302 {
-					http.Redirect(w, r, alias+"/m2/"+object, 302)
+					http.Redirect(w, r, other+"/maven2/"+object, 302)
 					return
 				}
 				w.WriteHeader(tc.mirrorStatus)
 			})
-			canonical := remote(t, func(w http.ResponseWriter, r *http.Request) {
-				canonicalCalls.Add(1)
-				if mirrorCalls.Load() != 1 || r.URL.Path != "/maven2/"+object {
-					t.Errorf("canonical contacted out of order or with wrong path: %s", r.URL.Path)
-				}
-				fmt.Fprint(w, "canonical")
-			})
 			portal := remote(t, func(w http.ResponseWriter, r *http.Request) {
-				dest := alias + "/m2"
-				if strings.HasSuffix(r.URL.Path, "/canonical.jar") {
-					dest = canonical + "/maven2"
+				dest := other
+				if strings.HasSuffix(r.URL.Path, "/first.jar") {
+					dest = first
 				}
-				http.Redirect(w, r, dest+"/"+object, 302)
+				http.Redirect(w, r, dest+"/maven2/"+object, 302)
 			})
-			c := testConfig(t, upstreamConfig{
-				SourceURLs: []sourceURL{
-					{URL: mirror + "/mirror"},
-					{URL: canonical + "/maven2", Aliases: []string{alias + "/m2"}},
-				},
-				RedirectOrigins: []string{alias},
-			})
-			c.Upstreams["portal"] = upstreamConfig{URL: portal}
-			c.Repositories["gradle-plugins"] = repoConfig{Upstreams: []string{"portal"}}
-			p, base, client := launch(t, c)
-			for _, loc := range []string{portalRoute + "alias.jar", portalRoute + "canonical.jar", route + object} {
+			c := routeConfig(t, portal, first, mirror)
+			c.hosts[hostOf(other)] = &hostConfig{SameAs: hostOf(first)}
+			_, base, client := launch(t, c)
+			start, next := portalRoute+"first.jar", portalRoute+"other.jar"
+			wantFirst, wantOther := int64(0), int64(0)
+			if tc.useOtherName {
+				start, next = next, start
+			}
+			if tc.wantOrigin {
+				if tc.useOtherName || tc.mirrorStatus == 302 {
+					wantOther = 1
+				} else {
+					wantFirst = 1
+				}
+			}
+			for _, loc := range []string{start, next, route + object} {
 				body(t, request(t, client, "GET", base+loc, nil), tc.wantStatus)
 			}
-			if mirrorCalls.Load() != 1 || canonicalCalls.Load() != tc.canonicalCalls {
-				t.Fatalf("mirror requests=%d canonical requests=%d", mirrorCalls.Load(), canonicalCalls.Load())
-			}
-			if tc.mirrorStatus == 404 {
-				up := p.repositories["public"].upstreams[0]
-				p.negative.add(up.negativeKey(object), time.Now().Add(-time.Second), false)
-				if got := body(t, request(t, client, "GET", base+route+object, nil), 200); got != "now on mirror" {
-					t.Fatalf("after expiry got %q", got)
-				}
-				if mirrorCalls.Load() != 2 || canonicalCalls.Load() != 0 {
-					t.Fatalf("after expiry mirror requests=%d canonical requests=%d", mirrorCalls.Load(), canonicalCalls.Load())
-				}
+			if mirrorCalls.Load() != 1 || firstCalls.Load() != wantFirst || otherCalls.Load() != wantOther {
+				t.Fatalf("mirror requests=%d first name=%d other name=%d", mirrorCalls.Load(), firstCalls.Load(), otherCalls.Load())
 			}
 		})
-	}
-}
-
-func TestSourceURLAliasValidation(t *testing.T) {
-	for _, tc := range []struct {
-		entry, err string
-	}{
-		{`{"url":"https://primary.invalid/m2","aliases":["https://alias.invalid/m2?x=y"]}`, "source URL alias"},
-		{`{"url":"https://primary.invalid/m2","aliases":["https://fallback.invalid:443/m2/"]}`, "duplicate source URL alias"},
-		{`{"url":"https://primary.invalid/m2","alias":["https://alias.invalid/m2"]}`, "unknown field"},
-		{`null`, "source_urls entries"},
-	} {
-		json := `{"upstreams":{"primary":{"source_urls":[` + tc.entry + `,"https://fallback.invalid/m2"]}},"repositories":{"public":{"upstreams":["primary"]}}}`
-		if _, err := readConfig(strings.NewReader(json)); err == nil || !strings.Contains(err.Error(), tc.err) {
-			t.Errorf("source URL %s: got %v, expected %q", tc.entry, err, tc.err)
-		}
 	}
 }
 
@@ -498,7 +405,7 @@ func TestSourceCooldownAllowsOnlyIndependentFallback(t *testing.T) {
 	var mirrorCalls, canonicalCalls atomic.Int64
 	mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		mirrorCalls.Add(1)
-		if !strings.HasPrefix(r.URL.Path, "/mirror/") {
+		if !strings.HasPrefix(r.URL.Path, "/maven2/") {
 			t.Errorf("retried the rate-limited origin at %s", r.URL.Path)
 		}
 		w.Header().Set("Retry-After", "60")
@@ -520,11 +427,10 @@ func TestSourceCooldownAllowsOnlyIndependentFallback(t *testing.T) {
 			fmt.Fprint(w, "canonical")
 		}
 	})
-	c := testConfig(t, upstreamConfig{SourceURLs: []sourceURL{
-		{URL: mirror + "/mirror"},
-		{URL: mirror + "/another-path"},
-		{URL: canonical + "/maven2", Aliases: []string{alias + "/maven2"}},
-	}})
+	c := testConfig(t, canonical, hostConfig{
+		Mirrors: []string{hostOf(mirror)}, Mounts: map[string]string{route: "/maven2/"},
+	})
+	c.hosts[hostOf(alias)] = &hostConfig{SameAs: hostOf(canonical)}
 	_, base, client := launch(t, c)
 	body(t, request(t, client, "GET", base+route+object, nil), 200)
 	for range 2 {
