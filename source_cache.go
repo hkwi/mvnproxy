@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"time"
@@ -36,7 +37,7 @@ func indexSourcePeers(routes originRouting) map[sourcePeerKey][]*originResolver 
 	return peers
 }
 
-func (p *proxy) reuseSource(object originObject, source sourceEndpoint, eager bool) upstreamResult {
+func (p *proxy) reuseSource(ctx context.Context, object originObject, source sourceEndpoint, eager bool) upstreamResult {
 	r := object.host.resolver
 	scope := object.egress().egressScope
 	peers := p.sourcePeers[sourcePeerKey{source.name, scope}]
@@ -53,11 +54,23 @@ func (p *proxy) reuseSource(object originObject, source sourceEndpoint, eager bo
 			continue
 		}
 		key := peer.objectKeyThrough(object.path, scope)
-		a := p.negative.peek(key)
+		var a absence
+		var entry diskEntry
+		if p.shared != nil {
+			snap, err := p.readCache(ctx, peer, key)
+			if err != nil {
+				if hit.file != nil {
+					hit.file.Close()
+				}
+				return upstreamResult{failure: storageUnavailable}
+			}
+			a, entry = snap.miss, snap.entry
+		} else {
+			a, entry = p.negative.peek(key), p.openFor(peer, key)
+		}
 		if a.Target == target && peer.hasEndpoint(a.Endpoint) && a.CheckedAt.After(miss.CheckedAt) {
 			miss = a
 		}
-		entry := p.openFor(peer, key)
 		if entry.file == nil {
 			continue
 		}
@@ -76,7 +89,7 @@ func (p *proxy) reuseSource(object originObject, source sourceEndpoint, eager bo
 		if hit.file != nil {
 			hit.file.Close()
 		}
-		life, _ := p.negativeLifetime(object)
+		life, _ := p.negativeLifetime(ctx, object)
 		if eager {
 			life = min(life, r.eagerCache.negative)
 		}

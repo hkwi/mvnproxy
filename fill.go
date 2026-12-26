@@ -15,7 +15,7 @@ import (
 type fillState struct {
 	forward       *fill
 	forwardBefore time.Time
-	file          *os.File
+	file          cacheReader
 	meta          record
 	available     int64
 	done          bool
@@ -149,7 +149,18 @@ func (p *proxy) runFill(f *fill, target originObject) failure {
 
 func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, budget int) failure {
 	r, key := target.host.resolver, target.cacheKey()
-	old := p.openFor(r, key)
+	snap, lookupErr := p.readCache(ctx, r, key)
+	if lookupErr != nil {
+		if local := p.openFor(r, key); local.file != nil {
+			if mayServeStale(local, target, storageUnavailable) {
+				f.cached(local, "STALE")
+				return failure{}
+			}
+			local.file.Close()
+		}
+		return storageUnavailable
+	}
+	old := snap.entry
 	if old.file != nil {
 		if p.usePositive(target, old.meta) {
 			f.cached(old, "HIT")
@@ -165,7 +176,7 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, bu
 	if old.file != nil {
 		oldMeta = &old.meta
 	}
-	result := p.resolve(ctx, target, http.MethodGet, oldMeta, budget)
+	result := p.resolve(ctx, target, http.MethodGet, oldMeta, snap.miss, budget)
 	if next := result.redirect; next != nil {
 		return p.fillRedirect(ctx, f, next, budget-next.hops)
 	}
@@ -175,9 +186,15 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, bu
 			old.file = nil
 			return failure{}
 		}
-		if old.file != nil && result.failure.status == http.StatusNotFound {
-			if err := p.cache.invalidate(key); err != nil {
-				p.log.Warn("cache invalidation failed", "key", key, "error", err)
+		if result.failure.status == http.StatusNotFound {
+			if p.shared != nil {
+				miss, _ := p.cacheableMiss(ctx, target, result.upstreamResult)
+				if miss != nil || (old.file != nil && result.endpoint != "") {
+					p.commitShared(key, snap.etag, s3Record{Negative: miss}, nil)
+					p.invalidateLocal(key)
+				}
+			} else if old.file != nil {
+				p.invalidateLocal(key)
 			}
 		}
 		return result.failure
@@ -239,16 +256,34 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, bu
 		if target.exactURL == nil {
 			meta.ComponentID = r.componentID(target.path)
 		}
-		if err := p.cache.commit(tmp, key, meta); err != nil {
-			p.log.Error("cache commit failed", "key", key, "error", err)
+		if p.shared == nil || p.commitShared(key, snap.etag, s3Record{Positive: &meta}, tmp) {
+			if err := p.cache.commit(tmp, key, meta); err != nil {
+				p.log.Error("cache commit failed", "key", key, "error", err)
+			}
 		}
 	} else if old.file != nil {
-		if err := p.cache.invalidate(key); err != nil {
-			p.log.Error("cache invalidation failed", "key", key, "error", err)
+		if p.shared != nil {
+			p.commitShared(key, snap.etag, s3Record{}, nil)
 		}
+		p.invalidateLocal(key)
 	}
 	p.negative.forget(key)
 	return failure{}
+}
+
+func (p *proxy) commitShared(key, etag string, item s3Record, file *os.File) bool {
+	stored, err := p.shared.put(p.ctx, key, etag, item, file)
+	if err != nil {
+		p.metrics.s3Failures.Add(1)
+		p.log.Error("shared cache commit failed", "key", key, "error", err)
+	}
+	return stored
+}
+
+func (p *proxy) invalidateLocal(key string) {
+	if err := p.cache.invalidate(key); err != nil {
+		p.log.Error("cache invalidation failed", "key", key, "error", err)
+	}
 }
 
 func (p *proxy) fillRedirect(ctx context.Context, f *fill, next *redirectedObject, budget int) failure {

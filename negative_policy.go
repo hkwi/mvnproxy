@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/xml"
 	"io"
 	"strings"
@@ -21,11 +22,11 @@ func newNegativePolicy(c normalCacheConfig) negativePolicy {
 	}
 }
 
-func (p *proxy) negativeLifetime(target originObject) (time.Duration, bool) {
+func (p *proxy) negativeLifetime(ctx context.Context, target originObject) (time.Duration, bool) {
 	policy := target.host.resolver.normalCache.negative
 	life, durable := policy.ordinary, false
 	if m := target.mavenPath(); m.kind == mavenRelease && (policy.published > 0 || policy.unverifiedSet) {
-		if p.hasReleaseEvidence(target, m) {
+		if p.hasReleaseEvidence(ctx, target, m) {
 			if policy.published > 0 {
 				life, durable = policy.published, true
 			}
@@ -36,24 +37,30 @@ func (p *proxy) negativeLifetime(target originObject) (time.Duration, bool) {
 	return life, durable
 }
 
-func (p *proxy) rememberMiss(target originObject, key string, result upstreamResult) {
+func (p *proxy) cacheableMiss(ctx context.Context, target originObject, result upstreamResult) (*absence, bool) {
 	if result.endpoint == "" || result.target == "" || result.checkedAt.IsZero() {
-		return
+		return nil, false
 	}
-	life, durable := p.negativeLifetime(target)
+	life, durable := p.negativeLifetime(ctx, target)
 	until := result.checkedAt.Add(life)
 	if life <= 0 || !time.Now().Before(until) {
-		return
+		return nil, false
 	}
 	if life > target.host.resolver.normalCache.negative.ordinary {
 		p.metrics.negativeExtended.Add(1)
 	}
-	p.negative.store(key, absence{
+	return &absence{
 		CheckedAt: result.checkedAt, Until: until, Endpoint: result.endpoint, Target: result.target,
-	}, durable)
+	}, durable
 }
 
-func (p *proxy) hasReleaseEvidence(target originObject, m mavenPath) bool {
+func (p *proxy) rememberMiss(ctx context.Context, target originObject, key string, result upstreamResult) {
+	if a, durable := p.cacheableMiss(ctx, target, result); a != nil {
+		p.negative.store(key, *a, durable)
+	}
+}
+
+func (p *proxy) hasReleaseEvidence(ctx context.Context, target originObject, m mavenPath) bool {
 	c := m.release
 	var pom struct {
 		XMLName  xml.Name `xml:"project"`
@@ -65,7 +72,7 @@ func (p *proxy) hasReleaseEvidence(target originObject, m mavenPath) bool {
 			Version string `xml:"version"`
 		} `xml:"parent"`
 	}
-	if p.readReleaseEvidence(target, m.base+c.pomPath(), 0, &pom) {
+	if p.readReleaseEvidence(ctx, target, m.base+c.pomPath(), 0, &pom) {
 		if pom.Group == "" {
 			pom.Group = pom.Parent.Group
 		}
@@ -83,7 +90,7 @@ func (p *proxy) hasReleaseEvidence(target originObject, m mavenPath) bool {
 		Artifact string   `xml:"artifactId"`
 		Versions []string `xml:"versioning>versions>version"`
 	}
-	if !p.readReleaseEvidence(target, m.base+c.metadataPath(), target.host.resolver.normalCache.metadata, &metadata) ||
+	if !p.readReleaseEvidence(ctx, target, m.base+c.metadataPath(), target.host.resolver.normalCache.metadata, &metadata) ||
 		strings.TrimSpace(metadata.Group) != c.groupID() || strings.TrimSpace(metadata.Artifact) != c.artifact {
 		return false
 	}
@@ -95,10 +102,11 @@ func (p *proxy) hasReleaseEvidence(target originObject, m mavenPath) bool {
 	return false
 }
 
-func (p *proxy) readReleaseEvidence(target originObject, object string, maxAge time.Duration, dest any) bool {
+func (p *proxy) readReleaseEvidence(ctx context.Context, target originObject, object string, maxAge time.Duration, dest any) bool {
 	target.path = object
-	entry, err := p.cache.open(target.cacheKey())
-	if err != nil {
+	snap, err := p.readCache(ctx, target.host.resolver, target.cacheKey())
+	entry := snap.entry
+	if err != nil || entry.file == nil {
 		return false
 	}
 	defer entry.file.Close()

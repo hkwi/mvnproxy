@@ -278,6 +278,7 @@ type upstreamClient struct {
 	hostNames       originNames
 	log             *slog.Logger
 	metrics         *metrics
+	shared          *s3Cache
 }
 
 type inheritedBody struct {
@@ -378,6 +379,23 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 	}
 	dest := origin(target)
 	g := s.destinations[dest]
+	var scope string
+	if s.shared != nil {
+		identity := dest
+		if host := s.hostNames[dest]; host.resolver != nil {
+			identity = host.resolver.authority.id
+		}
+		scope = digest(identity)
+		if !g.deadline().After(time.Now()) {
+			until, err := s.shared.cooldownUntil(ctx, scope)
+			if err != nil {
+				s.metrics.s3Failures.Add(1)
+				s.log.Warn("shared upstream cooldown lookup failed", "origin", dest, "error", err)
+				return nil, storageUnavailable
+			}
+			g.pause(until)
+		}
+	}
 	release, fail := g.acquire(ctx, s.queueTimeout)
 	if release == nil {
 		if fail.status == http.StatusTooManyRequests {
@@ -446,6 +464,12 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 				"circuit_breaker_opened", opened, "upstream_wait_ms", upstreamWait.Milliseconds(), "resume_at", g.deadline())
 			resp.Body.Close()
 			release()
+			if s.shared != nil && until.After(now) {
+				if err := s.shared.extendCooldown(ctx, scope, until); err != nil {
+					s.metrics.s3Failures.Add(1)
+					s.log.Warn("shared upstream cooldown update failed", "origin", dest, "error", err)
+				}
+			}
 			return nil, failure{http.StatusTooManyRequests, until}
 		}
 		resp.Body = &inheritedBody{ReadCloser: resp.Body, release: release}

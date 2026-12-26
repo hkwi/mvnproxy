@@ -246,3 +246,39 @@ policy. Adding or removing a registration does not itself trigger a fetch.
 
 Keep `cache_dir` on writable persistent storage to retain registrations in
 `eager-checks.json`.
+
+### Shared cache on S3-compatible storage
+
+For multiple mvnproxy replicas, set `s3_cache` in the server JSON. All
+replicas should use the same bucket, prefix, and origin/egress configuration,
+but each must have its own local `cache_dir`. Use the RustFS load balancer
+as the endpoint. The bucket must already exist. The S3 client uses the AWS
+credential provider chain (for example, `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY`); do not put the credentials in the config file.
+
+```json
+{
+  "s3_cache": {
+    "endpoint": "https://rustfs.example",
+    "bucket": "maven-cache",
+    "prefix": "shared",
+    "region": "us-east-1"
+  }
+}
+```
+
+Give the proxy permissions to read and write objects and distinguish missing
+keys from bucket/permission failures. The storage must support byte-range
+GET with `If-Match`, and conditional PUT with `If-Match` and
+`If-None-Match: *`. This backend uses single-object PUTs. Local size and
+entry limits do not limit the bucket: manage shared retention with an S3
+bucket lifecycle policy. Cache TTLs still control when mvnproxy rechecks
+upstream; they do not control bucket retention.
+
+During transient S3 failures the proxy makes a bounded number of attempts;
+`read_timeout` (default `10s`) limits each range operation and
+`write_timeout` (default `25s`) limits publication. A failed shared lookup
+is not an upstream miss: the proxy can serve a locally retained copy under
+the stale-if-error policy or return 503. Negative entries and upstream 429 cooldown deadlines are shared too. Fill
+coalescing, upstream connection limits, and the eager-rules file remain local
+to each proxy.

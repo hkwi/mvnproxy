@@ -12,5 +12,13 @@
   "fetch_timeout": "2m",
   "queue_timeout": "3s",
   "default_cooldown": "30s",
-  "max_redirects": 5
+  "max_redirects": 5,
+  "s3_cache": {
+    "endpoint": "https://rustfs.example",
+    "bucket": "maven-cache",
+    "region": "us-east-1",
+    "prefix": "maven",
+    "read_timeout": "10s",
+    "write_timeout": "25s"
+  }
 }
