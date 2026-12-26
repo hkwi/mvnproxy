@@ -137,6 +137,31 @@ without starting a listener or contacting an origin:
 mvnproxy -check-config -config config.full.example.json -origins origins.full.example.json
 ```
 
+### Outbound HTTP proxies
+
+Set `proxies` on an origin in the `-origins` file. It controls how mvnproxy
+connects to that origin and its mirrors; it does not set mirror priority.
+
+| Setting | Connection behavior |
+| --- | --- |
+| Omit `proxies` or set `"proxies": []` | Connect directly (default). |
+| `"proxies": ["direct"]` | Connect directly, ignoring proxy environment variables. |
+| `"proxies": ["env"]` | Use the standard proxy environment: HTTPS requests use `HTTPS_PROXY` or `https_proxy`. Connect directly if no proxy applies, including destinations matched by `NO_PROXY` or `no_proxy`. |
+| `"proxies": ["env:MAVEN_PROXY_URL"]` | Read a fixed proxy URL from the named variable at startup, for example `MAVEN_PROXY_URL=http://proxy.example:8080`. An unset or empty variable is a configuration error. |
+| `"proxies": ["http://proxy.example:8080"]` | Use a fixed HTTP proxy. |
+| `"proxies": ["https://proxy.example:8443"]` | Use a fixed HTTPS proxy. |
+
+Fixed proxy URLs, including values read with `env:NAME`, must use
+`http://` or `https://`. Use no path other than an optional trailing
+`/`, and omit query parameters and fragments. Fixed proxies do not consult
+`NO_PROXY`.
+
+Multiple entries are tried in order. For example,
+`"proxies": ["http://proxy.example:8080", "direct"]` falls back to a direct
+connection only if the proxy request fails at the transport level.
+An HTTP response, including 404, 429, or 5xx, does not trigger another
+egress attempt. Direct fallback is not implied when the list is nonempty.
+
 ## Operate the cache
 
 - mvnproxy does not authenticate clients. Keep it bound to localhost, or
