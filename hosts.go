@@ -23,8 +23,6 @@ type hostConfig struct {
 	CAFile            string             `json:"ca_file,omitempty"`
 	Proxies           []string           `json:"proxies,omitempty"`
 	ImmutableReleases bool               `json:"immutable_releases,omitempty"`
-	Concurrency       int                `json:"concurrency,omitempty"`
-	BearerTokenEnv    string             `json:"bearer_token_env,omitempty"`
 	Include           []string           `json:"include,omitempty"`
 	Exclude           []string           `json:"exclude,omitempty"`
 	KnownAbsent       []string           `json:"known_absent,omitempty"`

@@ -144,7 +144,6 @@ func TestOldRepositorySettingsAreRejected(t *testing.T) {
 func TestPoliciesBelongToTheSharedInstance(t *testing.T) {
 	c, err := loadConfig("", writeTestConfig(t, `{
 		"origin.invalid":{
-            "concurrency":3,
             "normal_cache":{"metadata_ttl":"36h","negative_ttl":"72h"},
             "eager_cache":{"metadata_ttl":"2m"}
         },
@@ -163,11 +162,8 @@ func TestPoliciesBelongToTheSharedInstance(t *testing.T) {
 		t.Fatalf("host names did not share an instance: %+v", target)
 	}
 	if r.normalCache.metadata != 36*time.Hour || r.normalCache.negative.ordinary != 72*time.Hour ||
-		r.eagerCache.metadata != 2*time.Minute || cap(r.gate.slots) != 3 {
+		r.eagerCache.metadata != 2*time.Minute {
 		t.Fatalf("origin policies were not applied: %+v", r)
-	}
-	if cap(p.hostNames.forHost(centralHost).resolver.gate.slots) != c.OriginConcurrent {
-		t.Fatal("origin concurrency setting escaped its own origin")
 	}
 }
 
@@ -203,8 +199,9 @@ func TestServerConfigSetsIndependentConnectionLimits(t *testing.T) {
 	}
 	u := p.hostNames.forHost(centralHost).resolver
 	tr := u.transports[0]
-	if cap(u.gate.slots) != 5 || tr.MaxConnsPerHost != 3 || tr.MaxIdleConnsPerHost != 3 {
-		t.Fatalf("got request limit=%d, connection limit=%d, idle limit=%d", cap(u.gate.slots), tr.MaxConnsPerHost, tr.MaxIdleConnsPerHost)
+	limit := cap(p.destinations[origin(httpsHost(centralHost))].slots)
+	if limit != 5 || tr.MaxConnsPerHost != 3 || tr.MaxIdleConnsPerHost != 3 {
+		t.Fatalf("got request limit=%d, connection limit=%d, idle limit=%d", limit, tr.MaxConnsPerHost, tr.MaxIdleConnsPerHost)
 	}
 	invalid, err := loadConfig(writeTestConfig(t, `{"origin_tcp_connections":0}`), "")
 	if err != nil {

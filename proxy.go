@@ -365,10 +365,6 @@ type sourcePlan struct {
 func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, method string, old *record, budget int, plan sourcePlan) upstreamResult {
 	u := host.resolver
 	authority := host.authorityEndpoint()
-	release, fail := u.gate.acquire(ctx, p.queueTimeout)
-	if release == nil {
-		return upstreamResult{failure: fail}
-	}
 	failed := failure{status: http.StatusNotFound}
 	sources := u.mirrors
 	if plan.originOnly {
@@ -391,11 +387,6 @@ func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, me
 					result = check
 				}
 			}
-			if result.response != nil {
-				result.response.Body = &inheritedBody{ReadCloser: result.response.Body, release: release}
-			} else {
-				release()
-			}
 			return result
 		}
 		failed = preferFailure(failed, result.failure)
@@ -403,7 +394,6 @@ func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, me
 			break
 		}
 	}
-	release()
 	return upstreamResult{failure: failed}
 }
 

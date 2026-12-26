@@ -61,7 +61,6 @@ func TestFullConfigExamples(t *testing.T) {
 		checkKeys(originsFile+":"+key, values, typ)
 	}
 
-	t.Setenv("MVNPROXY_EXAMPLE_ORIGIN_BEARER_TOKEN", "example-bearer")
 	c, err := loadConfig(serverFile, originsFile)
 	if err != nil {
 		t.Fatal(err)

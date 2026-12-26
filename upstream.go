@@ -35,11 +35,9 @@ type originResolver struct {
 	mirrors    []sourceEndpoint
 	allowed    map[string]bool
 	transports []*http.Transport
-	bearer     string
 	include    []*regexp.Regexp
 	exclude    []*regexp.Regexp
 	absent     []*regexp.Regexp
-	gate       *gate
 	stats      *upstreamStats
 }
 
@@ -87,17 +85,6 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 		mavenPaths: paths, immutable: options.ImmutableReleases,
 		normalCache: normal, eagerCache: options.EagerCache.compile(), staleIfError: ttl(options.StaleIfError, 24*time.Hour),
 		allowed: make(map[string]bool),
-	}
-	limit := options.Concurrency
-	if limit < 0 {
-		return nil, errors.New("concurrency must not be negative")
-	}
-	if limit == 0 {
-		limit = c.OriginConcurrent
-	}
-	u.gate = newGate(limit)
-	if u.bearer, err = secretEnv("bearer_token_env", options.BearerTokenEnv); err != nil {
-		return nil, err
 	}
 	u.authority = sourceState{id: identity.authorityID, cooldown: &cooldown{}}
 	seen := make(map[string]bool)
@@ -311,14 +298,10 @@ type upstreamResult struct {
 func (s *upstreamClient) endpoint(ctx context.Context, host originHost, source sourceEndpoint, path, method string, old *record, budget int) upstreamResult {
 	u := host.resolver
 	target := source.objectURL(path)
-	credentialOrigin := ""
-	if source.id == u.authority.id {
-		credentialOrigin = origin(&target)
-	}
 	for hops := 0; hops <= budget; hops++ {
 		dest := origin(&target)
 		key := digest(target.String())
-		resp, fail := s.request(ctx, u, source.cooldown, &target, method, credentialOrigin, key, old)
+		resp, fail := s.request(ctx, u, source.cooldown, &target, method, key, old)
 		if resp == nil {
 			return upstreamResult{failure: fail}
 		}
@@ -374,7 +357,7 @@ func (s *upstreamClient) endpoint(ctx context.Context, host originHost, source s
 	return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 }
 
-func (s *upstreamClient) request(ctx context.Context, u *originResolver, source *cooldown, target *url.URL, method, credentialOrigin, key string, old *record) (*http.Response, failure) {
+func (s *upstreamClient) request(ctx context.Context, u *originResolver, source *cooldown, target *url.URL, method, key string, old *record) (*http.Response, failure) {
 	if until := source.deadline(); until.After(time.Now()) {
 		return nil, failure{http.StatusTooManyRequests, until}
 	}
@@ -410,9 +393,6 @@ func (s *upstreamClient) request(ctx context.Context, u *originResolver, source 
 		}
 		req.Header.Set("User-Agent", "maven-cache-proxy/1")
 		req.Header.Set("Accept-Encoding", "identity")
-		if u.bearer != "" && dest == credentialOrigin {
-			req.Header.Set("Authorization", "Bearer "+u.bearer)
-		}
 		if old != nil && old.Source == u.sourceID && old.Target == key {
 			if old.ETag != "" {
 				req.Header.Set("If-None-Match", old.ETag)

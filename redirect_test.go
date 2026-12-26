@@ -106,21 +106,13 @@ func TestRoutedRedirectUsesCanonicalCacheAndMirror(t *testing.T) {
 		if r.URL.Path != "/maven2/"+object {
 			t.Errorf("mirror received path %q", r.URL.Path)
 		}
-		if r.Header.Get("Authorization") != "" {
-			t.Error("portal credentials reached the mirror")
-		}
 		fmt.Fprint(w, "from mirror")
 	})
-	t.Setenv("TEST_PORTAL_TOKEN", "synthetic")
 	portal := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		portals.Add(1)
-		if r.Header.Get("Authorization") != "Bearer synthetic" {
-			t.Error("missing portal credentials")
-		}
 		http.Redirect(w, r, canonical+"/maven2/"+object, 302)
 	})
 	c := routeConfig(t, portal, canonical, preferred)
-	c.hosts[hostOf(portal)].BearerTokenEnv = "TEST_PORTAL_TOKEN"
 	p, base, client := launch(t, c)
 
 	alias := "a/redirect/source/1/source-1.jar"

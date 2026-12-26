@@ -10,7 +10,6 @@
     "ca_file": "",
     "proxies": ["direct"],
     "immutable_releases": true,
-    "concurrency": 8,
     "include": ["^maven2/(com|org)/example/"],
     "exclude": ["^maven2/com/example/private/"],
     "known_absent": ["^maven2/com/example/retired/"],
@@ -31,8 +30,5 @@
   },
   "repo-alt.example": {
     "same_as": "repo.example"
-  },
-  "repo-bearer.example": {
-    "bearer_token_env": "MVNPROXY_EXAMPLE_ORIGIN_BEARER_TOKEN"
   }
 }

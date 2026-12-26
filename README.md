@@ -29,9 +29,9 @@ not for the Nexus UI, API, or on-disk data format.
   or retry via an equivalent hostname or another egress proxy; an eligible
   independent source or cached response can still serve it. Cooldown state
   is local to each running process.
-- **Upstream concurrency control.** Per-upstream and per-destination limits
-  cap in-flight requests, including response bodies and redirect hops. This
-  bounds HTTP/2 requests across connections, independently of the TCP limit.
+- **Upstream concurrency control.** Each destination has a shared limit for
+  in-flight HTTP requests, including response bodies and redirect hops.
+  This bounds HTTP/2 requests independently of the TCP connection limit.
 - **Streaming cache fills.** Ordinary GETs start receiving data as it is
   downloaded, and concurrent requests for the same file share that transfer.
   Interrupted downloads do not become cache entries.
@@ -111,8 +111,9 @@ cache namespace but does not affect metric labels.
 Use `-config` with [config.example.json](config.example.json) as a starting
 point for server-wide options. Without `-config`, `config.json` is read if
 present, whether or not `-origins` is supplied. `origin_concurrency` defaults
-to 16 in-flight HTTP requests per destination and is also the default
-per-upstream limit.
+to 16 in-flight HTTP requests per destination. Origins using the same
+mirror share that mirror's limit, and hostnames linked by `same_as` share
+the origin destination limit.
 `origin_tcp_connections` independently defaults to 2 connections per
 destination per transport (one transport per upstream and egress setting).
 HTTP/2 can multiplex requests over those connections; HTTP/1.1 is limited
@@ -126,21 +127,10 @@ to validate options without starting a listener. Define origins only in
 use `mounts` for any client paths you want to keep.
 
 For every supported key, see [config.full.example.json](config.full.example.json)
-and [origins.full.example.json](origins.full.example.json). The full examples
-show optional token settings; they are a reference, not a configuration to
-deploy as-is.
-
-### Private origins
-
-If a private origin expects a Bearer token, set `bearer_token_env` on that
-origin to the name of the environment variable containing the token. mvnproxy
-does not forward it to mirrors or cross-origin redirect destinations.
-
-To validate the full examples without starting a listener or contacting an
-origin, supply a dummy token:
+and [origins.full.example.json](origins.full.example.json). To validate them
+without starting a listener or contacting an origin:
 
 ```sh
-MVNPROXY_EXAMPLE_ORIGIN_BEARER_TOKEN=example-bearer \
 mvnproxy -check-config -config config.full.example.json -origins origins.full.example.json
 ```
 

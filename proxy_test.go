@@ -313,14 +313,12 @@ func TestNegativeCacheOnlyAfterAuthoritativeMiss(t *testing.T) {
 	}
 }
 
-func TestRedirectSchedulesDestinationAndDoesNotForwardCredentials(t *testing.T) {
-	t.Setenv("UP_TOKEN", "synthetic-token")
+func TestRedirectUsesDestinationConcurrencyLimit(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
+	releaseDestination := closeOnce(release)
+	defer releaseDestination()
 	var calls atomic.Int64
 	dest := remote(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" {
-			t.Error("upstream auth leaked over a cross-origin redirect")
-		}
 		if calls.Add(1) == 1 {
 			close(started)
 		}
@@ -331,19 +329,17 @@ func TestRedirectSchedulesDestinationAndDoesNotForwardCredentials(t *testing.T) 
 		}
 	})
 	src := remote(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer synthetic-token" {
-			t.Error("missing upstream auth")
+		if r.URL.Path == "/direct.jar" {
+			fmt.Fprint(w, "direct")
+			return
 		}
 		http.Redirect(w, r, dest+r.URL.Path+"?opaque=1", 302)
 	})
 	mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" {
-			t.Error("upstream auth leaked to a mirror")
-		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
 	c := testConfig(t, src, hostConfig{
-		Concurrency: 4, RedirectOrigins: []string{dest}, BearerTokenEnv: "UP_TOKEN", Mirrors: []string{hostOf(mirror)},
+		RedirectOrigins: []string{dest}, Mirrors: []string{hostOf(mirror)},
 	})
 	c.OriginConcurrent = 1
 	_, base, client := launch(t, c)
@@ -355,9 +351,12 @@ func TestRedirectSchedulesDestinationAndDoesNotForwardCredentials(t *testing.T) 
 		errs <- err
 	}()
 	await(t, started)
+	if got := body(t, request(t, client, "GET", base+route+"direct.jar", nil), 200); got != "direct" {
+		t.Fatalf("the busy redirect destination blocked an independent upstream request: %q", got)
+	}
 	second := request(t, client, "GET", base+route+"other.jar", nil)
 	body(t, second, 503)
-	close(release)
+	releaseDestination()
 	if err := <-errs; err != nil {
 		t.Fatal(err)
 	}
