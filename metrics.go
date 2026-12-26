@@ -53,7 +53,7 @@ func (m *metrics) trackUpstream(u *originResolver) {
 
 var prometheusLabelEscaper = strings.NewReplacer("\\", "\\\\", "\n", "\\n", "\"", "\\\"")
 
-func (m *metrics) serve(w http.ResponseWriter, cache *diskCache) {
+func (m *metrics) serve(w http.ResponseWriter, cache *diskCache, activeFills int) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	for _, v := range []struct {
 		name  string
@@ -67,6 +67,7 @@ func (m *metrics) serve(w http.ResponseWriter, cache *diskCache) {
 	} {
 		fmt.Fprintf(w, "maven_proxy_%s_total %d\n", v.name, v.count.Load())
 	}
+	fmt.Fprintf(w, "# TYPE maven_proxy_active_fills gauge\nmaven_proxy_active_fills %d\n", activeFills)
 	const responses = "maven_proxy_upstream_responses_total"
 	fmt.Fprintf(w, "# TYPE %s counter\n", responses)
 	for _, name := range slices.Sorted(maps.Keys(m.upstreams)) {

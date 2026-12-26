@@ -198,7 +198,7 @@ egress attempt. Direct fallback is not implied when the list is nonempty.
   without paths or query strings.
 - Use one cache directory per process. The disk cache evicts old entries by
   write time as it reaches its size or entry limit. Budget extra disk space
-  for incomplete downloads (up to `max_fills × max_object_bytes`).
+  for incomplete downloads in addition to the cache size limit.
 
 ### Normal and eager cache policies
 

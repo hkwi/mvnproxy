@@ -103,6 +103,12 @@ func (f *fill) complete(fail failure) {
 	f.wake()
 }
 
+func (p *proxy) fillCount() int {
+	p.fillsMu.Lock()
+	defer p.fillsMu.Unlock()
+	return p.activeFills
+}
+
 func (p *proxy) join(target originObject) (*fill, bool) {
 	key := target.fillKey()
 	p.fillsMu.Lock()
@@ -112,7 +118,7 @@ func (p *proxy) join(target originObject) (*fill, bool) {
 		p.metrics.joined.Add(1)
 		return f, true
 	}
-	if p.activeFills >= p.MaxFills || p.ctx.Err() != nil {
+	if p.ctx.Err() != nil {
 		return nil, false
 	}
 	f := &fill{refs: 2, keys: []string{key}, fillState: fillState{changed: make(chan struct{})}}

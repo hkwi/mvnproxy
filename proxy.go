@@ -67,10 +67,11 @@ type proxy struct {
 	clientMounts clientMounts
 	negative     *negativeCache
 	sourcePeers  map[sourcePeerKey][]*originResolver
-	fillsMu      sync.Mutex
-	workers      sync.WaitGroup
-	activeFills  int
-	fills        map[string]*fill
+
+	fillsMu     sync.Mutex
+	workers     sync.WaitGroup
+	activeFills int
+	fills       map[string]*fill
 }
 
 func newProxy(ctx context.Context, c config, logger *slog.Logger) (*proxy, error) {
@@ -168,7 +169,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	if req.URL.Path == "/metrics" {
 		if req.Method == http.MethodGet {
-			p.metrics.serve(w, p.cache)
+			p.metrics.serve(w, p.cache, p.fillCount())
 		}
 		return
 	}
