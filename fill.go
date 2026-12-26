@@ -103,7 +103,8 @@ func (f *fill) complete(fail failure) {
 	f.wake()
 }
 
-func (p *proxy) join(host originHost, object, key string) (*fill, bool) {
+func (p *proxy) join(target originObject) (*fill, bool) {
+	key := target.fillKey()
 	p.fillsMu.Lock()
 	defer p.fillsMu.Unlock()
 	if f := p.fills[key]; f != nil {
@@ -121,7 +122,7 @@ func (p *proxy) join(host originHost, object, key string) (*fill, bool) {
 	p.workers.Add(1)
 	go func() {
 		defer p.workers.Done()
-		fail := p.runFill(f, host, object, key)
+		fail := p.runFill(f, target)
 		p.fillsMu.Lock()
 		f.complete(fail)
 		for _, k := range f.keys {
@@ -134,17 +135,17 @@ func (p *proxy) join(host originHost, object, key string) (*fill, bool) {
 	return f, false
 }
 
-func (p *proxy) runFill(f *fill, host originHost, object, key string) failure {
+func (p *proxy) runFill(f *fill, target originObject) failure {
 	ctx, cancel := context.WithTimeout(p.ctx, time.Duration(p.FetchTimeout))
 	defer cancel()
-	return p.fillOrigin(ctx, f, host, object, key, p.MaxRedirects)
+	return p.fillOrigin(ctx, f, target, p.MaxRedirects)
 }
 
-func (p *proxy) fillOrigin(ctx context.Context, f *fill, host originHost, object, key string, budget int) failure {
-	r := host.resolver
+func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, budget int) failure {
+	r, key := target.host.resolver, target.cacheKey()
 	old := p.openFor(r, key)
 	if old.file != nil {
-		if p.usePositive(r, object, old.meta) {
+		if p.usePositive(target, old.meta) {
 			f.cached(old, "HIT")
 			return failure{}
 		}
@@ -158,12 +159,12 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, host originHost, object
 	if old.file != nil {
 		oldMeta = &old.meta
 	}
-	result := p.resolve(ctx, host, object, http.MethodGet, oldMeta, budget)
+	result := p.resolve(ctx, target, http.MethodGet, oldMeta, budget)
 	if next := result.redirect; next != nil {
 		return p.fillRedirect(ctx, f, next, budget-next.hops)
 	}
 	if result.response == nil && result.cached.file == nil {
-		if mayServeStale(old, r, object, result.failure) {
+		if mayServeStale(old, target, result.failure) {
 			f.cached(old, "STALE")
 			old.file = nil
 			return failure{}
@@ -228,7 +229,10 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, host originHost, object
 	}
 	meta.Length = n
 	if cacheable {
-		meta.ComponentID = r.componentID(object)
+		meta.ComponentID = noCachedComponent
+		if target.exactURL == nil {
+			meta.ComponentID = r.componentID(target.path)
+		}
 		if err := p.cache.commit(tmp, key, meta); err != nil {
 			p.log.Error("cache commit failed", "key", key, "error", err)
 		}
@@ -237,12 +241,12 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, host originHost, object
 			p.log.Error("cache invalidation failed", "key", key, "error", err)
 		}
 	}
-	p.negative.forget(r.negativeKey(object))
+	p.negative.forget(key)
 	return failure{}
 }
 
 func (p *proxy) fillRedirect(ctx context.Context, f *fill, next *redirectedObject, budget int) failure {
-	key := next.host.resolver.objectKey(next.path)
+	key := next.fillKey()
 	p.fillsMu.Lock()
 	if target := p.fills[key]; target != nil {
 		// Register links under fillsMu so two fills cannot link to each other.
@@ -262,7 +266,7 @@ func (p *proxy) fillRedirect(ctx context.Context, f *fill, next *redirectedObjec
 	p.fills[key] = f
 	f.keys = append(f.keys, key)
 	p.fillsMu.Unlock()
-	return p.fillOrigin(ctx, f, next.host, next.path, key, budget)
+	return p.fillOrigin(ctx, f, next.originObject, budget)
 }
 
 func hasDirective(value string, names ...string) bool {

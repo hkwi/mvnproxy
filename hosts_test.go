@@ -120,7 +120,7 @@ func TestHostEntriesShareCacheAndMirrorAtOriginLevel(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, upstreamRoutes := testHostRoutes(t, c)
-	if _, matched := upstreamRoutes.redirect(mirrorURL); matched {
+	if _, matched := upstreamRoutes.redirect(mirrorURL, nil); matched {
 		t.Fatal("configuring a mirror also registered it as an origin")
 	}
 	p, base, client := launch(t, c)
@@ -276,7 +276,7 @@ func TestMovingSharedSettingsBetweenNamesPreservesCache(t *testing.T) {
 	}, dir))
 	before := a.hostNames.forHost(first).resolver
 	after := b.hostNames.forHost(second).resolver
-	if before.metricName != after.metricName || before.negativeKey(object) != after.negativeKey(object) || before.authority.id != after.authority.id {
+	if before.metricName != after.metricName || before.objectKey(object) != after.objectKey(object) || before.authority.id != after.authority.id {
 		t.Fatal("moving the shared settings changed the instance's metrics or cache provenance")
 	}
 	res := request(t, nextClient, "GET", next+"/"+second+"/"+object, nil)

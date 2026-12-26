@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"slices"
 	"time"
 )
 
@@ -11,28 +12,39 @@ type sourcePeerKey struct {
 
 func indexSourcePeers(routes originRouting) map[sourcePeerKey][]*originResolver {
 	peers := make(map[sourcePeerKey][]*originResolver)
-	add := func(host string, r *originResolver) {
-		key := sourcePeerKey{host, r.egressScope}
-		peers[key] = append(peers[key], r)
+	add := func(host, scope string, r *originResolver) {
+		key := sourcePeerKey{host, scope}
+		if !slices.Contains(peers[key], r) {
+			peers[key] = append(peers[key], r)
+		}
 	}
 	for _, host := range routes.names {
-		add(host.name, host.resolver)
+		if !host.redirectOnly {
+			add(host.name, host.resolver.egressScope, host.resolver)
+		}
 	}
 	for _, r := range routes.instances {
 		for _, mirror := range r.mirrors {
-			add(mirror.name, r)
+			add(mirror.name, r.egressScope, r)
+		}
+		for address := range r.redirects {
+			if target := routes.names[address]; target.redirectOnly {
+				add(target.name, r.egressScope, target.resolver)
+			}
 		}
 	}
 	return peers
 }
 
-func (p *proxy) reuseSource(r *originResolver, source sourceEndpoint, object string, eager bool) upstreamResult {
-	peers := p.sourcePeers[sourcePeerKey{source.name, r.egressScope}]
+func (p *proxy) reuseSource(object originObject, source sourceEndpoint, eager bool) upstreamResult {
+	r := object.host.resolver
+	scope := object.egress().egressScope
+	peers := p.sourcePeers[sourcePeerKey{source.name, scope}]
 	if len(peers) < 2 {
 		return upstreamResult{}
 	}
 
-	url := source.objectURL(object)
+	url := source.objectURL(object.path)
 	target := digest(url.String())
 	var hit diskEntry
 	var miss absence
@@ -40,7 +52,7 @@ func (p *proxy) reuseSource(r *originResolver, source sourceEndpoint, object str
 		if peer == r {
 			continue
 		}
-		key := peer.objectKey(object)
+		key := peer.objectKeyThrough(object.path, scope)
 		a := p.negative.peek(key)
 		if a.Target == target && peer.hasEndpoint(a.Endpoint) && a.CheckedAt.After(miss.CheckedAt) {
 			miss = a
@@ -64,7 +76,7 @@ func (p *proxy) reuseSource(r *originResolver, source sourceEndpoint, object str
 		if hit.file != nil {
 			hit.file.Close()
 		}
-		life, _ := p.negativeLifetime(r, object)
+		life, _ := p.negativeLifetime(object)
 		if eager {
 			life = min(life, r.eagerCache.negative)
 		}
@@ -80,7 +92,7 @@ func (p *proxy) reuseSource(r *originResolver, source sourceEndpoint, object str
 	if hit.file == nil {
 		return upstreamResult{}
 	}
-	if !r.freshPositive(r.mavenPath(object), hit.meta, eager) {
+	if !r.freshPositive(object.mavenPath(), hit.meta, eager) {
 		hit.file.Close()
 		return upstreamResult{}
 	}

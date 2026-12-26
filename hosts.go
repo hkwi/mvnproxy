@@ -254,6 +254,22 @@ func compileOrigins(c serverConfig, hosts map[string]*hostConfig) (originRouting
 			})
 		}
 	}
+	for _, source := range routes.instances {
+		for address := range source.redirects {
+			if _, found := routes.names[address]; found {
+				continue
+			}
+			name := strings.TrimSuffix(strings.TrimPrefix(address, "https://"), ":443")
+			r, err := buildOrigin(c, name, hostConfig{}, roots, identifyOrigin(name, ""))
+			if err != nil {
+				return originRouting{}, fmt.Errorf("redirect origin %q: %w", name, err)
+			}
+			r.metricName = "host:" + name
+			r.allowed[address] = true
+			routes.instances = append(routes.instances, r)
+			routes.names[address] = originHost{name: name, resolver: r, redirectOnly: true}
+		}
+	}
 	sort.Slice(routes.mounts, func(i, j int) bool { return len(routes.mounts[i].prefix) > len(routes.mounts[j].prefix) })
 	return routes, nil
 }

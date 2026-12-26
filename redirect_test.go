@@ -70,8 +70,8 @@ func TestCrossOriginRedirectLogs(t *testing.T) {
 		path, target, message, level, route string
 		status                              int
 	}{
-		{"direct.jar", allowed, "upstream redirect accepted", "INFO", "direct", http.StatusOK},
-		{"registered.jar", registered, "upstream redirect accepted", "INFO", "registered", http.StatusOK},
+		{"direct.jar", allowed, "upstream redirect accepted", "INFO", "origin", http.StatusOK},
+		{"registered.jar", registered, "upstream redirect accepted", "INFO", "origin", http.StatusOK},
 		{"outside-root.jar", registered, "redirect URL refused by origin resolver", "WARN", "", http.StatusBadGateway},
 		{"denied.jar", denied + ":443", "redirect origin is not allowed", "WARN", "", http.StatusBadGateway},
 	} {
@@ -254,20 +254,128 @@ func TestRoutedRedirectUsesCanonicalFailurePolicy(t *testing.T) {
 	}
 }
 
-func TestRedirectRouteRejectsQueryEvenWhenOriginIsAllowed(t *testing.T) {
+func TestRedirectOnlyOriginOwnsCacheAndMetrics(t *testing.T) {
+	var hits, misses atomic.Int64
+	dest := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/" + object:
+			hits.Add(1)
+			fmt.Fprint(w, "from delivery host")
+		case "/missing.jar":
+			misses.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected request to delivery host: %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	redirect := func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, dest+r.URL.Path, http.StatusFound)
+	}
+	portal, other, denied := remote(t, redirect), remote(t, redirect), remote(t, redirect)
+	c := testConfig(t, portal, hostConfig{RedirectOrigins: []string{dest}})
+	ca := c.hosts[hostOf(portal)].CAFile
+	testOrigin(c, other, "/other/", hostConfig{CAFile: ca, RedirectOrigins: []string{dest}})
+	testOrigin(c, denied, "/denied/", hostConfig{CAFile: ca})
+	p, base, client := launch(t, c)
+	destRoute := "/" + hostOf(dest) + "/"
+
+	body(t, request(t, client, "GET", base+destRoute+object, nil), 404)
+	body(t, request(t, client, "GET", base+route+object, nil), 200)
+	res := request(t, client, "GET", base+"/other/"+object, nil)
+	if got := body(t, res, 200); got != "from delivery host" || res.Header.Get("X-Cache") != "HIT" {
+		t.Fatalf("delivery cache was not shared: body %q, headers %v", got, res.Header)
+	}
+	for _, prefix := range []string{route, "/other/"} {
+		body(t, request(t, client, "GET", base+prefix+"missing.jar", nil), 404)
+	}
+	body(t, request(t, client, "GET", base+"/denied/"+object, nil), 502)
+	body(t, request(t, client, "GET", base+destRoute+object, nil), 404)
+	if hits.Load() != 1 || misses.Load() != 1 {
+		t.Fatalf("delivery requests: hits=%d misses=%d", hits.Load(), misses.Load())
+	}
+	metrics := body(t, request(t, client, "GET", base+"/metrics", nil), 200)
+	for _, code := range []int{200, 404} {
+		want := fmt.Sprintf("maven_proxy_upstream_responses_total{code=%q,upstream=%q,origin=%q} 1",
+			strconv.Itoa(code), "host:"+hostOf(dest), dest)
+		if !strings.Contains(metrics, want+"\n") {
+			t.Errorf("missing %s in metrics:\n%s", want, metrics)
+		}
+	}
+
+	p.awaitWorkers(context.Background())
+	c.hosts[hostOf(dest)] = &hostConfig{CAFile: ca}
+	_, base, client = launch(t, c)
+	res = request(t, client, "GET", base+destRoute+object, nil)
+	if got := body(t, res, 200); got != "from delivery host" || res.Header.Get("X-Cache") != "HIT" || hits.Load() != 1 {
+		t.Fatalf("public route did not reuse the delivery cache: body %q, headers %v, calls %d", got, res.Header, hits.Load())
+	}
+}
+
+func TestAllowedRedirectKeepsQueryAcrossOriginRegistration(t *testing.T) {
+	var calls atomic.Int64
+	destinationPath := "/maven2/" + object
 	canonical := remote(t, func(w http.ResponseWriter, r *http.Request) {
-		t.Error("invalid redirect was dialed")
-		w.WriteHeader(500)
+		calls.Add(1)
+		switch r.URL.RawQuery {
+		case "variant=first":
+			fmt.Fprint(w, "first variant")
+		case "variant=missing":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected authority request: %q", r.URL.RequestURI())
+			w.WriteHeader(http.StatusBadRequest)
+		}
 	})
 	preferred := remote(t, func(w http.ResponseWriter, r *http.Request) {
-		t.Error("invalid redirect was routed")
-		w.WriteHeader(500)
+		fmt.Fprint(w, "mirror without query")
 	})
 	portal := remote(t, func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, canonical+"/maven2/"+object+"?opaque=1", 302)
+		variant := strings.TrimPrefix(r.URL.Path, "/")
+		http.Redirect(w, r, canonical+destinationPath+"?variant="+variant, http.StatusFound)
+	})
+	c := testConfig(t, portal, hostConfig{RedirectOrigins: []string{canonical}})
+	p, base, client := launch(t, c)
+	for range 2 {
+		if got := body(t, request(t, client, "GET", base+route+"first", nil), 200); got != "first variant" {
+			t.Fatal(got)
+		}
+		body(t, request(t, client, "GET", base+route+"missing", nil), 404)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected separately cached query results, got %d requests", calls.Load())
+	}
+
+	p.awaitWorkers(context.Background())
+	authorityMount := "/" + hostOf(canonical) + "/"
+	c.hosts[hostOf(canonical)] = &hostConfig{
+		CAFile: c.hosts[hostOf(portal)].CAFile, MavenPaths: []string{"/maven2/"},
+		Mirrors: []string{hostOf(preferred)},
+	}
+	_, base, client = launch(t, c)
+	if got := body(t, request(t, client, "GET", base+authorityMount+"maven2/"+object, nil), 200); got != "mirror without query" {
+		t.Fatal(got)
+	}
+	res := request(t, client, "GET", base+route+"first", nil)
+	if got := body(t, res, 200); got != "first variant" || res.Header.Get("X-Cache") != "HIT" || calls.Load() != 2 {
+		t.Fatalf("query cache was not retained after registration: body %q, headers %v, calls %d", got, res.Header, calls.Load())
+	}
+	body(t, request(t, client, "GET", base+route+"missing", nil), 404)
+	if calls.Load() != 3 {
+		t.Fatalf("the uncached query bypassed the delivery host: got %d total calls", calls.Load())
+	}
+}
+
+func TestRedirectQueryRequiresExplicitPermission(t *testing.T) {
+	reject := func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unapproved query reached an upstream")
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+	canonical, preferred := remote(t, reject), remote(t, reject)
+	portal := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, canonical+"/maven2/"+object+"?variant=first", http.StatusFound)
 	})
 	c := routeConfig(t, portal, canonical, preferred)
-	c.hosts[hostOf(portal)].RedirectOrigins = []string{canonical}
 	_, base, client := launch(t, c)
 	body(t, request(t, client, "GET", base+portalRoute+object, nil), 502)
 }
@@ -296,7 +404,7 @@ func TestOriginURLResolution(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dest, matched := urls.redirect(loc)
+		dest, matched := urls.redirect(loc, nil)
 		if dest == nil {
 			dest = &redirectedObject{}
 		}

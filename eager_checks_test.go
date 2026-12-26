@@ -112,7 +112,7 @@ func TestEagerChecksApplyAcrossRepositories(t *testing.T) {
 	}
 	repo := p.hostNames.forHost(hostOf(authority)).resolver
 	u := repo
-	if a := p.negative.lookup(u.negativeKey(missing), time.Now(), true); a.Endpoint != u.authority.id {
+	if a := p.negative.lookup(u.objectKey(missing), time.Now(), true); a.Endpoint != u.authority.id {
 		t.Fatal("negative cache was not confirmed by the origin")
 	}
 	e := p.open(repo.objectKey(metadataObject))
@@ -162,7 +162,7 @@ func TestExpiryRechecksTheRequestedFileAtOrigin(t *testing.T) {
 	p, base, client := launch(t, eagerCheckConfig(t, mirror, authority))
 	body(t, request(t, client, "GET", base+route+object, nil), 404)
 	u := p.hostNames.forHost(hostOf(authority)).resolver
-	key := u.negativeKey(object)
+	key := u.objectKey(object)
 	a := p.negative.lookup(key, time.Now(), true)
 	if a.Endpoint != u.mirrors[0].id {
 		t.Fatal("first miss was not mirror-confirmed")
@@ -288,7 +288,7 @@ func TestEagerTTLDoesNotShortenNormalCache(t *testing.T) {
 					setCachedObjectAge(t, p, r.objectKey(tc.object), d)
 					return
 				}
-				key := r.negativeKey(tc.object)
+				key := r.objectKey(tc.object)
 				now := time.Now()
 				a := p.negative.lookup(key, now, true)
 				if a.Endpoint != r.authority.id || a.Until.Sub(a.CheckedAt) != 24*time.Hour {
