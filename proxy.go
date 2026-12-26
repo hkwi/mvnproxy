@@ -15,6 +15,13 @@ import (
 )
 
 func (r *originResolver) objectKey(object string) string {
+	return r.objectKeyThrough(object, r.egressScope)
+}
+
+func (r *originResolver) objectKeyThrough(object, scope string) string {
+	if scope != "" {
+		object = "egress\x00" + scope + "\x00" + object
+	}
 	return digest(r.cacheKey + "\x00" + object)
 }
 
@@ -179,13 +186,13 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	p.metrics.requests.Add(1)
+	target := originObject{host: host, path: object}
 	if req.Method == http.MethodHead {
-		p.serveHead(w, req, host, object)
+		p.serveHead(w, req, target)
 		return
 	}
-	key := r.objectKey(object)
-	if entry := p.openFor(r, key); entry.file != nil {
-		if p.usePositive(r, object, entry.meta) {
+	if entry := p.openFor(r, target.cacheKey()); entry.file != nil {
+		if p.usePositive(target, entry.meta) {
 			defer entry.file.Close()
 			p.metrics.hits.Add(1)
 			serveEntry(w, req, object, entry, "HIT")
@@ -193,7 +200,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		entry.file.Close()
 	}
-	f, joined := p.join(host, object, key)
+	f, joined := p.join(target)
 	if f == nil {
 		p.replyFailure(w, failure{status: http.StatusServiceUnavailable})
 		return
@@ -247,8 +254,8 @@ func isFresh(r record, ttl time.Duration) bool {
 	return ttl > 0 && time.Since(r.StoredAt) < ttl && !hasDirective(r.CacheControl, "no-cache")
 }
 
-func (p *proxy) usePositive(r *originResolver, object string, cached record) bool {
-	m := r.mavenPath(object)
+func (p *proxy) usePositive(target originObject, cached record) bool {
+	r, m := target.host.resolver, target.mavenPath()
 	eager := m.mutable() && p.eagerChecks.matches(m)
 	return (!eager || cached.Endpoint == r.authority.id) && r.freshPositive(m, cached, eager)
 }
@@ -260,24 +267,23 @@ func (r *originResolver) freshPositive(m mavenPath, cached record, eager bool) b
 	return isFresh(cached, r.lifetime(m, eager))
 }
 
-func mayServeStale(entry diskEntry, r *originResolver, object string, fail failure) bool {
+func mayServeStale(entry diskEntry, target originObject, fail failure) bool {
+	r := target.host.resolver
 	if entry.file == nil || r.staleIfError <= 0 ||
 		hasDirective(entry.meta.CacheControl, "no-cache", "must-revalidate", "proxy-revalidate") ||
 		(fail.status != http.StatusTooManyRequests && fail.status < 500) {
 		return false
 	}
-	m := r.mavenPath(object)
-	return time.Since(entry.meta.StoredAt)-r.lifetime(m, false) <= r.staleIfError
+	return time.Since(entry.meta.StoredAt)-r.lifetime(target.mavenPath(), false) <= r.staleIfError
 }
 
-func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, host originHost, object string) {
+func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, target originObject) {
 	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(p.FetchTimeout))
 	defer cancel()
 	budget := p.MaxRedirects
 	visited := make(map[string]bool)
 	for {
-		r := host.resolver
-		key := r.objectKey(object)
+		r, key := target.host.resolver, target.cacheKey()
 		if visited[key] {
 			p.replyFailure(w, failure{status: http.StatusBadGateway})
 			return
@@ -288,15 +294,15 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, host originH
 		if old.file != nil {
 			oldMeta = &old.meta
 		}
-		if oldMeta != nil && p.usePositive(r, object, *oldMeta) {
+		if oldMeta != nil && p.usePositive(target, *oldMeta) {
 			p.metrics.hits.Add(1)
-			serveEntry(w, req, object, old, "HIT")
+			serveEntry(w, req, target.path, old, "HIT")
 			old.file.Close()
 			return
 		}
-		result := p.resolve(ctx, host, object, http.MethodHead, oldMeta, budget)
-		if mayServeStale(old, r, object, result.failure) {
-			serveEntry(w, req, object, old, "STALE")
+		result := p.resolve(ctx, target, http.MethodHead, oldMeta, budget)
+		if mayServeStale(old, target, result.failure) {
+			serveEntry(w, req, target.path, old, "STALE")
 			old.file.Close()
 			return
 		}
@@ -304,13 +310,13 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, host originH
 			old.file.Close()
 		}
 		if next := result.redirect; next != nil {
-			host, object = next.host, next.path
+			target = next.originObject
 			budget -= next.hops
 			continue
 		}
 		if result.cached.file != nil {
 			p.metrics.hits.Add(1)
-			serveEntry(w, req, object, result.cached, "HIT")
+			serveEntry(w, req, target.path, result.cached, "HIT")
 			result.cached.file.Close()
 			return
 		}
@@ -334,9 +340,9 @@ type resolved struct {
 	source string
 }
 
-func (p *proxy) resolve(ctx context.Context, host originHost, object, method string, old *record, budget int) resolved {
+func (p *proxy) resolve(ctx context.Context, target originObject, method string, old *record, budget int) resolved {
 	missResult := resolved{upstreamResult: upstreamResult{failure: failure{status: http.StatusNotFound}}}
-	u := host.resolver
+	u, object := target.host.resolver, target.path
 	if ctx.Err() != nil {
 		return resolved{upstreamResult: upstreamResult{failure: failure{status: http.StatusGatewayTimeout}}}
 	}
@@ -347,9 +353,9 @@ func (p *proxy) resolve(ctx context.Context, host originHost, object, method str
 		p.metrics.negativeHits.Add(1)
 		return missResult
 	}
-	m := u.mavenPath(object)
+	m := target.mavenPath()
 	registered := p.eagerChecks.matches(m)
-	key := u.negativeKey(object)
+	key := target.cacheKey()
 	now := time.Now()
 	miss := p.negative.lookup(key, now, true)
 	if !u.hasEndpoint(miss.Endpoint) {
@@ -364,19 +370,19 @@ func (p *proxy) resolve(ctx context.Context, host originHost, object, method str
 		return missResult
 	}
 	plan := sourcePlan{
-		originOnly: originOnly, verifyMirror: registered, mutable: m.mutable(),
-		reuseShared: old == nil && miss.Until.IsZero(),
+		originOnly: originOnly || target.exactURL != nil, verifyMirror: registered, mutable: m.mutable(),
+		reuseShared: old == nil && miss.Until.IsZero() && target.exactURL == nil,
 	}
 	if method == http.MethodHead {
 		old = nil
 	}
-	result := p.resolveUpstream(ctx, host, object, method, old, budget, plan)
+	result := p.resolveUpstream(ctx, target, method, old, budget, plan)
 	if result.failure.status == http.StatusNotFound {
 		if result.cachedMiss {
 			p.metrics.negativeHits.Add(1)
 		}
 		if method == http.MethodGet {
-			p.rememberMiss(u, object, key, result)
+			p.rememberMiss(target, key, result)
 		}
 	} else if result.failure.status != 0 && freshMiss && originOnly {
 		p.metrics.negativeHits.Add(1)
@@ -389,9 +395,9 @@ type sourcePlan struct {
 	originOnly, verifyMirror, mutable, reuseShared bool
 }
 
-func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, method string, old *record, budget int, plan sourcePlan) upstreamResult {
-	u := host.resolver
-	authority := host.authorityEndpoint()
+func (p *proxy) resolveUpstream(ctx context.Context, target originObject, method string, old *record, budget int, plan sourcePlan) upstreamResult {
+	u := target.host.resolver
+	authority := target.host.authorityEndpoint()
 	failed := failure{status: http.StatusNotFound}
 	sources := u.mirrors
 	if plan.originOnly {
@@ -405,15 +411,15 @@ func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, me
 		var result upstreamResult
 		var stop bool
 		if plan.reuseShared && ctx.Err() == nil {
-			result = p.reuseSource(u, source, object, plan.verifyMirror)
+			result = p.reuseSource(target, source, plan.verifyMirror)
 		}
 		if result.endpoint == "" {
-			result, stop = p.trySource(ctx, host, source, object, method, old, budget)
+			result, stop = p.trySource(ctx, target, source, method, old, budget)
 		}
 		if result.endpoint != "" {
 			if plan.verifyMirror && source.id != u.authority.id && result.endpoint != u.authority.id && result.redirect == nil &&
 				(plan.mutable || result.failure.status == http.StatusNotFound) {
-				check, _ := p.trySource(ctx, host, authority, object, method, old, budget)
+				check, _ := p.trySource(ctx, target, authority, method, old, budget)
 				if check.endpoint != "" {
 					if result.response != nil {
 						result.response.Body.Close()
@@ -434,9 +440,9 @@ func (p *proxy) resolveUpstream(ctx context.Context, host originHost, object, me
 	return upstreamResult{failure: failed}
 }
 
-func (p *proxy) trySource(ctx context.Context, host originHost, source sourceEndpoint, object, method string, old *record, budget int) (upstreamResult, bool) {
-	u := host.resolver
-	result := p.endpoint(ctx, host, source, object, method, old, budget)
+func (p *proxy) trySource(ctx context.Context, target originObject, source sourceEndpoint, method string, old *record, budget int) (upstreamResult, bool) {
+	u := target.host.resolver
+	result := p.endpoint(ctx, target, source, method, old, budget)
 	if result.redirect != nil {
 		result.endpoint = source.id
 		return result, false

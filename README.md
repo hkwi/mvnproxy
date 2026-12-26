@@ -187,10 +187,15 @@ egress attempt. Direct fallback is not implied when the list is nonempty.
   imposes a usage limit.
 - `known_absent` skips operator-defined path patterns. Use `include` and
   `exclude` to keep private coordinates off public sources.
-- Redirects to registered hostnames must match their `maven_paths` and use
-  their cache and mirrors. List other HTTPS delivery hosts in
-  `redirect_origins`; this does not create a client-facing path. Cross-origin
-  redirect decisions are logged without paths or query strings.
+- Redirects to registered hostnames use the destination's cache and mirrors
+  and must match its `maven_paths`. Listing an HTTPS delivery host in
+  `redirect_origins` gives it its own cache and upstream metrics without
+  publishing a client-facing path. Until it is explicitly registered, it uses
+  the authorizing origin's proxy and CA settings. Publishing it later can
+  reuse cached objects when the origin identity and egress settings match.
+  Redirects with query strings require explicit permission and are cached by
+  exact URL without using mirrors. Cross-origin redirect decisions are logged
+  without paths or query strings.
 - Use one cache directory per process. The disk cache evicts old entries by
   write time as it reaches its size or entry limit. Budget extra disk space
   for incomplete downloads (up to `max_fills × max_object_bytes`).

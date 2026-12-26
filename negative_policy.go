@@ -21,15 +21,11 @@ func newNegativePolicy(c normalCacheConfig) negativePolicy {
 	}
 }
 
-func (u *originResolver) negativeKey(object string) string {
-	return digest(u.cacheKey + "\x00" + object)
-}
-
-func (p *proxy) negativeLifetime(r *originResolver, object string) (time.Duration, bool) {
-	policy := r.normalCache.negative
+func (p *proxy) negativeLifetime(target originObject) (time.Duration, bool) {
+	policy := target.host.resolver.normalCache.negative
 	life, durable := policy.ordinary, false
-	if m := r.mavenPath(object); m.kind == mavenRelease && (policy.published > 0 || policy.unverifiedSet) {
-		if p.hasReleaseEvidence(r, m) {
+	if m := target.mavenPath(); m.kind == mavenRelease && (policy.published > 0 || policy.unverifiedSet) {
+		if p.hasReleaseEvidence(target, m) {
 			if policy.published > 0 {
 				life, durable = policy.published, true
 			}
@@ -40,16 +36,16 @@ func (p *proxy) negativeLifetime(r *originResolver, object string) (time.Duratio
 	return life, durable
 }
 
-func (p *proxy) rememberMiss(r *originResolver, object, key string, result upstreamResult) {
-	if result.endpoint == "" || result.checkedAt.IsZero() {
+func (p *proxy) rememberMiss(target originObject, key string, result upstreamResult) {
+	if result.endpoint == "" || result.target == "" || result.checkedAt.IsZero() {
 		return
 	}
-	life, durable := p.negativeLifetime(r, object)
+	life, durable := p.negativeLifetime(target)
 	until := result.checkedAt.Add(life)
 	if life <= 0 || !time.Now().Before(until) {
 		return
 	}
-	if life > r.normalCache.negative.ordinary {
+	if life > target.host.resolver.normalCache.negative.ordinary {
 		p.metrics.negativeExtended.Add(1)
 	}
 	p.negative.store(key, absence{
@@ -57,7 +53,7 @@ func (p *proxy) rememberMiss(r *originResolver, object, key string, result upstr
 	}, durable)
 }
 
-func (p *proxy) hasReleaseEvidence(r *originResolver, m mavenPath) bool {
+func (p *proxy) hasReleaseEvidence(target originObject, m mavenPath) bool {
 	c := m.release
 	var pom struct {
 		XMLName  xml.Name `xml:"project"`
@@ -69,7 +65,7 @@ func (p *proxy) hasReleaseEvidence(r *originResolver, m mavenPath) bool {
 			Version string `xml:"version"`
 		} `xml:"parent"`
 	}
-	if p.readReleaseEvidence(r, m.base+c.pomPath(), 0, &pom) {
+	if p.readReleaseEvidence(target, m.base+c.pomPath(), 0, &pom) {
 		if pom.Group == "" {
 			pom.Group = pom.Parent.Group
 		}
@@ -87,7 +83,7 @@ func (p *proxy) hasReleaseEvidence(r *originResolver, m mavenPath) bool {
 		Artifact string   `xml:"artifactId"`
 		Versions []string `xml:"versioning>versions>version"`
 	}
-	if !p.readReleaseEvidence(r, m.base+c.metadataPath(), r.normalCache.metadata, &metadata) ||
+	if !p.readReleaseEvidence(target, m.base+c.metadataPath(), target.host.resolver.normalCache.metadata, &metadata) ||
 		strings.TrimSpace(metadata.Group) != c.groupID() || strings.TrimSpace(metadata.Artifact) != c.artifact {
 		return false
 	}
@@ -99,14 +95,15 @@ func (p *proxy) hasReleaseEvidence(r *originResolver, m mavenPath) bool {
 	return false
 }
 
-func (p *proxy) readReleaseEvidence(r *originResolver, object string, maxAge time.Duration, dest any) bool {
-	entry, err := p.cache.open(r.objectKey(object))
+func (p *proxy) readReleaseEvidence(target originObject, object string, maxAge time.Duration, dest any) bool {
+	target.path = object
+	entry, err := p.cache.open(target.cacheKey())
 	if err != nil {
 		return false
 	}
 	defer entry.file.Close()
 	const maxEvidenceBytes = 1 << 20
-	if !r.accepts(entry.meta) || entry.meta.Length < 1 || entry.meta.Length > maxEvidenceBytes ||
+	if !target.host.resolver.accepts(entry.meta) || entry.meta.Length < 1 || entry.meta.Length > maxEvidenceBytes ||
 		maxAge > 0 && !isFresh(entry.meta, maxAge) {
 		return false
 	}

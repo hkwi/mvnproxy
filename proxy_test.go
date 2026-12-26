@@ -303,7 +303,7 @@ func TestNegativeCacheOnlyAfterAuthoritativeMiss(t *testing.T) {
 		t.Fatalf("negative cache calls %d and %d", misses.Load(), mirrors.Load())
 	}
 	u := p.hostNames.forHost(hostOf(primary)).resolver
-	key := u.negativeKey(object)
+	key := u.objectKey(object)
 	a := p.negative.lookup(key, time.Now(), true)
 	a.Until = time.Now().Add(-time.Second)
 	p.negative.store(key, a, false)

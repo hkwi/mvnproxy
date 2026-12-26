@@ -117,7 +117,7 @@ func TestSharedCacheKeepsProvenanceAndRecheckPolicy(t *testing.T) {
 			if entry.meta.Endpoint != r.mirrors[0].id || !entry.meta.StoredAt.Equal(donor.meta.StoredAt) {
 				t.Fatalf("the borrowed hit was not recorded at its original time as mirror-derived: %+v", entry.meta)
 			}
-			a, b := p.negative.peek(r.negativeKey(missing)), p.negative.peek(from.negativeKey(missing))
+			a, b := p.negative.peek(r.objectKey(missing)), p.negative.peek(from.objectKey(missing))
 			if a.Endpoint != r.mirrors[0].id || a.CheckedAt.IsZero() || !a.CheckedAt.Equal(b.CheckedAt) || !a.Until.Equal(a.CheckedAt.Add(24*time.Hour)) {
 				t.Fatalf("the borrowed miss was not recorded at its original time as mirror-derived: %+v", a)
 			}
@@ -128,7 +128,7 @@ func TestSharedCacheKeepsProvenanceAndRecheckPolicy(t *testing.T) {
 			} else {
 				setCachedObjectAge(t, p, r.objectKey(metadata), 25*time.Hour)
 				a.Until = time.Now().Add(-time.Second)
-				p.negative.store(r.negativeKey(missing), a, false)
+				p.negative.store(r.objectKey(missing), a, false)
 			}
 			for _, path := range []string{metadataObject, missPath} {
 				if got := body(t, request(t, client, "GET", base+route+path, nil), 200); got != "from primary" {
@@ -166,7 +166,7 @@ func TestSharedSourceUsesReceivingRouteTTL(t *testing.T) {
 
 	donor := p.hostNames.forHost(hostOf(mirror)).resolver
 	setCachedObjectAge(t, p, donor.objectKey("maven2/"+metadataObject), 36*time.Hour)
-	key := donor.negativeKey("maven2/missing.jar")
+	key := donor.objectKey("maven2/missing.jar")
 	a := p.negative.peek(key)
 	a.CheckedAt = time.Now().Add(-36 * time.Hour)
 	a.Until = a.CheckedAt.Add(time.Duration(long))

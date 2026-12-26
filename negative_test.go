@@ -75,7 +75,7 @@ func TestPublishedReleaseMissesSurviveRestart(t *testing.T) {
 	}
 	checkAt := time.Now()
 	u := p.hostNames.forHost(hostOf(up)).resolver
-	saved, err := readNegative(filepath.Join(c.CacheDir, "negative", u.negativeKey(a+".jar")))
+	saved, err := readNegative(filepath.Join(c.CacheDir, "negative", u.objectKey(a+".jar")))
 	deadline := saved.Until
 	if err != nil || deadline.Sub(checkAt) < 47*time.Hour || deadline.Sub(checkAt) > 48*time.Hour {
 		t.Fatalf("expected 48 hour TTL, got %v (%v)", deadline.Sub(checkAt), err)
@@ -83,11 +83,11 @@ func TestPublishedReleaseMissesSurviveRestart(t *testing.T) {
 	restarted, next, nextClient := launch(t, c)
 	for _, path := range long {
 		body(t, request(t, nextClient, "GET", next+route+path, nil), 404)
-		if !restarted.negative.contains(u.negativeKey(path), checkAt.Add(24*time.Hour)) {
+		if !restarted.negative.contains(u.objectKey(path), checkAt.Add(24*time.Hour)) {
 			t.Fatalf("%q was not cached for the next daily batch", path)
 		}
 	}
-	if restarted.negative.contains(u.negativeKey(a+".jar"), deadline) {
+	if restarted.negative.contains(u.objectKey(a+".jar"), deadline) {
 		t.Fatal("hit extended the original expiry")
 	}
 	for _, path := range short {
@@ -131,8 +131,8 @@ func TestReleaseMissRequiresSameSourceAndNoUpstreamFailure(t *testing.T) {
 		t.Fatalf("extended a miss using a different origin's POM or an upstream error: %d", n)
 	}
 	a, b := p.hostNames.forHost(hostOf(primary)).resolver, p.hostNames.forHost(hostOf(second)).resolver
-	if !p.negative.contains(a.negativeKey(object), time.Now()) ||
-		p.negative.contains(b.negativeKey(object), time.Now()) {
+	if !p.negative.contains(a.objectKey(object), time.Now()) ||
+		p.negative.contains(b.objectKey(object), time.Now()) {
 		t.Fatal("did not distinguish confirmed 404 from a rate limit")
 	}
 }
@@ -248,8 +248,8 @@ func TestFreshVersionIndexIsReleaseEvidence(t *testing.T) {
 		body(t, request(t, client, "GET", base+route+unlisted, nil), 404)
 		src := p.hostNames.forHost(hostOf(up)).resolver
 		tomorrow := time.Now().Add(24 * time.Hour)
-		if !p.negative.contains(src.negativeKey(listed), tomorrow) ||
-			p.negative.contains(src.negativeKey(unlisted), tomorrow) {
+		if !p.negative.contains(src.objectKey(listed), tomorrow) ||
+			p.negative.contains(src.objectKey(unlisted), tomorrow) {
 			t.Fatal("classification did not require that the version be listed")
 		}
 		if p.metrics.negativeDurable.Load() != 1 {
@@ -289,15 +289,15 @@ func TestOptionalPolicyForUnverifiedReleases(t *testing.T) {
 			}
 			src := p.hostNames.forHost(hostOf(up)).resolver
 			now := time.Now()
-			if p.negative.contains(src.negativeKey(release), now) != tc.cached ||
-				!p.negative.contains(src.negativeKey(snapshot), now) ||
-				!p.negative.contains(src.negativeKey(metadata), now) {
+			if p.negative.contains(src.objectKey(release), now) != tc.cached ||
+				!p.negative.contains(src.objectKey(snapshot), now) ||
+				!p.negative.contains(src.objectKey(metadata), now) {
 				t.Fatal("unverified policy applied to wrong path class")
 			}
 			other, _, _ := launch(t, c)
-			if other.negative.contains(src.negativeKey(release), now.Add(24*time.Hour)) != tc.durable ||
-				other.negative.contains(src.negativeKey(snapshot), now) ||
-				other.negative.contains(src.negativeKey(metadata), now) {
+			if other.negative.contains(src.objectKey(release), now.Add(24*time.Hour)) != tc.durable ||
+				other.negative.contains(src.objectKey(snapshot), now) ||
+				other.negative.contains(src.objectKey(metadata), now) {
 				t.Fatal("unverified policy persisted wrong path class")
 			}
 		})

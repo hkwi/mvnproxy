@@ -35,6 +35,7 @@ type originResolver struct {
 	authority  sourceState
 	mirrors    []sourceEndpoint
 	allowed    map[string]bool
+	redirects  map[string]bool
 	transports []*http.Transport
 	include    []*regexp.Regexp
 	exclude    []*regexp.Regexp
@@ -85,7 +86,7 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 		cacheKey: identity.cacheKey, sourceID: identity.sourceID,
 		mavenPaths: paths, immutable: options.ImmutableReleases,
 		normalCache: normal, eagerCache: options.EagerCache.compile(), staleIfError: ttl(options.StaleIfError, 24*time.Hour),
-		allowed: make(map[string]bool),
+		allowed: make(map[string]bool), redirects: make(map[string]bool),
 	}
 	u.authority = sourceState{id: identity.authorityID, cooldown: &cooldown{}}
 	seen := make(map[string]bool)
@@ -105,7 +106,7 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 		if err != nil {
 			return nil, err
 		}
-		u.allowed[origin(target)] = true
+		u.redirects[origin(target)] = true
 	}
 	for _, set := range []struct {
 		src []string
@@ -139,7 +140,9 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 	if len(proxies) == 0 {
 		proxies = []string{"direct"}
 	}
-	u.egressScope = digest(options.CAFile + "\x00" + strings.Join(proxies, "\x00"))
+	if options.CAFile != "" || len(proxies) != 1 || proxies[0] != "direct" {
+		u.egressScope = digest(options.CAFile + "\x00" + strings.Join(proxies, "\x00"))
+	}
 	for _, raw := range proxies {
 		var proxy func(*http.Request) (*url.URL, error)
 		switch raw {
@@ -300,13 +303,16 @@ type upstreamResult struct {
 	failure    failure
 }
 
-func (s *upstreamClient) endpoint(ctx context.Context, host originHost, source sourceEndpoint, path, method string, old *record, budget int) upstreamResult {
-	u := host.resolver
-	target := source.objectURL(path)
+func (s *upstreamClient) endpoint(ctx context.Context, object originObject, source sourceEndpoint, method string, old *record, budget int) upstreamResult {
+	u := object.host.resolver
+	target := source.objectURL(object.path)
+	if object.exactURL != nil {
+		target = *object.exactURL
+	}
 	for hops := 0; hops <= budget; hops++ {
 		dest := origin(&target)
 		key := digest(target.String())
-		resp, fail := s.request(ctx, u, source.cooldown, &target, method, key, old)
+		resp, fail := s.request(ctx, u, object.egress(), source.cooldown, &target, method, key, old)
 		if resp == nil {
 			return upstreamResult{failure: fail}
 		}
@@ -321,14 +327,18 @@ func (s *upstreamClient) endpoint(ctx context.Context, host originHost, source s
 			}
 			to := origin(next)
 			fields := []any{"upstream", u.metricName, "from_origin", dest, "origin", to, "status", resp.StatusCode, "hops", hops + 1}
-			if route, matched := s.hostNames.redirect(next); matched {
+			policy := object.redirectPolicy(to)
+			if policy == nil && object.exactURL != nil && dest == to {
+				policy = u
+			}
+			if route, matched := s.hostNames.redirect(next, policy); matched {
 				if route == nil {
 					s.log.Warn("redirect URL refused by origin resolver", fields...)
 					return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 				}
-				if route.host.resolver != u || route.path != path {
+				if route.host.resolver != u || route.path != object.path || route.exactURL != nil || object.exactURL != nil {
 					if dest != to {
-						s.log.Info("upstream redirect accepted", append(fields, "route", "registered")...)
+						s.log.Info("upstream redirect accepted", append(fields, "route", "origin")...)
 					}
 					route.hops = hops + 1
 					s.metrics.redirects.Add(1)
@@ -347,12 +357,12 @@ func (s *upstreamClient) endpoint(ctx context.Context, host originHost, source s
 			if dest != to {
 				s.log.Info("upstream redirect accepted", append(fields, "route", "direct")...)
 			}
-			next.Fragment = ""
+			next.Fragment, next.RawFragment = "", ""
 			target = *next
 			s.metrics.redirects.Add(1)
 		default:
 			endpoint := source.id
-			if s.hostNames[dest].resolver == u && target.Path == "/"+path &&
+			if s.hostNames[dest].resolver == u && target.Path == "/"+object.path &&
 				target.RawPath == "" && target.RawQuery == "" && !target.ForceQuery {
 				endpoint = u.authority.id
 			}
@@ -362,7 +372,7 @@ func (s *upstreamClient) endpoint(ctx context.Context, host originHost, source s
 	return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 }
 
-func (s *upstreamClient) request(ctx context.Context, u *originResolver, source *cooldown, target *url.URL, method, key string, old *record) (*http.Response, failure) {
+func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver, source *cooldown, target *url.URL, method, key string, old *record) (*http.Response, failure) {
 	if until := source.deadline(); until.After(time.Now()) {
 		return nil, failure{http.StatusTooManyRequests, until}
 	}
@@ -375,7 +385,7 @@ func (s *upstreamClient) request(ctx context.Context, u *originResolver, source 
 		}
 		return nil, fail
 	}
-	for i, transport := range u.transports {
+	for i, transport := range egress.transports {
 		if until := maxDeadline(source.deadline(), g.deadline()); until.After(time.Now()) {
 			release()
 			return nil, failure{http.StatusTooManyRequests, until}
@@ -409,7 +419,7 @@ func (s *upstreamClient) request(ctx context.Context, u *originResolver, source 
 		s.metrics.upstreamRequests.Add(1)
 		resp, err := transport.RoundTrip(req)
 		if err != nil {
-			s.log.Warn("upstream transport failed", "upstream", u.sourceID, "origin", dest,
+			s.log.Warn("upstream transport failed", "upstream", u.metricName, "origin", dest,
 				"egress_index", i, "error_type", fmt.Sprintf("%T", err), "timeout", isTimeout(err))
 			continue
 		}

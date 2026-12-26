@@ -53,7 +53,7 @@ func TestBuiltinCentralWithoutConfig(t *testing.T) {
 		if !ok || target.name != name || target.resolver != entry.resolver || obj != path {
 			t.Fatalf("%s: %+v %q %t", name, target, obj, ok)
 		}
-		redirect, matched := p.hostNames.redirect(&url.URL{Scheme: "https", Host: name, Path: "/" + path})
+		redirect, matched := p.hostNames.redirect(&url.URL{Scheme: "https", Host: name, Path: "/" + path}, nil)
 		if !matched || redirect == nil || redirect.host != target || redirect.path != path {
 			t.Fatalf("redirect from %s: %+v matched=%t", name, redirect, matched)
 		}
