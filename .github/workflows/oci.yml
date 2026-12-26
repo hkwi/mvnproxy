@@ -1,0 +1,49 @@
+name: OCI image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: go test -race ./...
+      - name: Build and smoke-test the image
+        run: |
+          docker buildx build --load --tag mvnproxy:smoke .
+          docker volume create mvnproxy-smoke
+          trap 'docker rm -f mvnproxy-smoke; docker volume rm mvnproxy-smoke' EXIT
+          docker run -d --name mvnproxy-smoke -p 127.0.0.1::8081 -v mvnproxy-smoke:/nexus-data mvnproxy:smoke
+          address=$(docker port mvnproxy-smoke 8081/tcp)
+          curl --fail --retry 8 --retry-connrefused --retry-max-time 15 --max-time 3 "http://$address/healthz"
+          docker logs mvnproxy-smoke
+
+  publish:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Publish to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --tag "ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME" \
+            --output type=image,oci-mediatypes=true,push=true .

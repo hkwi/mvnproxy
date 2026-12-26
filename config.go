@@ -145,8 +145,12 @@ func (c upstreamConfig) cacheScopeConfig() upstreamConfig {
 const mib = 1 << 20
 
 func defaultConfig() config {
+	listen := os.Getenv("MVNPROXY_LISTEN")
+	if listen == "" {
+		listen = "127.0.0.1:8080"
+	}
 	return config{
-		Listen: "127.0.0.1:8080", CacheDir: "cache", MaxCacheBytes: 20 << 30,
+		Listen: listen, CacheDir: "cache", MaxCacheBytes: 20 << 30,
 		MaxObjectBytes: 512 * mib, MaxEntries: 100000, MaxNegative: 10000,
 		MaxFills: 32, OriginConcurrent: 8, ConnectTimeout: duration(5 * time.Second),
 		HeaderTimeout: duration(15 * time.Second), FetchTimeout: duration(2 * time.Minute),

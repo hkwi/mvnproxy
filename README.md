@@ -1,102 +1,138 @@
-# Maven Cache Proxy
+# mvnproxy
 
-A read-only Maven/Gradle cache, not a hosted repository or a Nexus Group metadata merger.
+mvnproxy is a read-only Maven repository cache for Maven and Gradle builds.
+It is designed to keep repeated builds fast without sending every cache miss,
+redirect, or rate-limited request to Maven Central.
+
+## How it differs
+
+[Nexus Repository](https://github.com/sonatype/nexus-public) is an artifact
+manager with hosted, proxy, and group repositories. [Reposilite](https://github.com/dzikoysk/reposilite)
+also supports hosting and proxying Maven repositories. mvnproxy focuses on
+caching published content: it does not accept uploads, merge group metadata,
+or rewrite upstream files. Its Nexus compatibility is for download clients,
+not for the Nexus UI, API, or on-disk data format.
+
+- **Mirror-first Central.** Google’s Central mirror is tried first. A normal
+  mirror 404 or 410 is cached, not retried against Central. The two official
+  Central hostnames share one cache and only one of them is a fetch candidate.
+  A redirect from another configured repository to Central enters that same
+  resolver, rather than bypassing the mirror or its cache.
+- **`Retry-After` circuit breaker.** When Central returns HTTP 429, mvnproxy
+  stops sending traffic to it until the delay or HTTP date in `Retry-After`.
+  The fallback is 30 seconds if the header is missing or invalid. The same
+  rule applies to other upstreams. A request does not sleep through cooldown
+  or retry via an equivalent hostname or another egress proxy; an eligible
+  independent source or cached response can still serve it. Cooldown state
+  is local to each running process.
+- **Upstream concurrency control.** Per-upstream and per-destination limits
+  cap in-flight requests, including response bodies and redirect hops. This
+  also bounds concurrent HTTP/2 streams, not just TCP connections. Concurrent
+  GETs for the same object share a cache fill.
+- **Cache policy based on what changes.** Cached Central releases do not
+  expire on a timer, subject to upstream cache directives. Expired Central
+  metadata, snapshots, and misses are rechecked at the origin only on demand.
+  Operators can opt selected artifacts into earlier origin checks.
+
+## Run the OCI image
+
+The image listens on port **8081** and exposes Central at
+**`/repository/maven-public/`**, matching the Nexus download URL convention.
 
 ```sh
-go run .
+docker run -d --name mvnproxy \
+  -p 127.0.0.1:8081:8081 \
+  -v mvnproxy-data:/nexus-data \
+  ghcr.io/hkwi/mvnproxy:main
 ```
 
-An entry `"origin.example": {}` creates `/origin.example/` and proxies its
-remaining path to that registered HTTPS origin. Add `mirrors` to the host
-to try them before the origin. `same_as` exposes another hostname without
-making it a fetch candidate. `mounts` maps extra local path prefixes to
-origin path prefixes, so all routes to the same origin path share one cache.
-For scoped Maven policies, `maven_paths` identifies Maven repository roots
-below the host root (such as `/maven2/`).
+The image runs as UID/GID `200:200` and stores data under `/nexus-data`. If
+you use a bind mount instead of a named volume, make it writable by that
+user. Use a fresh directory; do not reuse Nexus Repository storage.
+GHCR images support Linux amd64 and arm64. The `main` tag follows the
+default branch; pushed `v*` Git tags publish images with the matching tag.
+Authenticate to GHCR if the package is private.
 
-Maven Central works without a config file at
-`/repo.maven.apache.org/maven2/`, `/repo1.maven.org/maven2/` and
-`/repository/maven-public/` on `http://127.0.0.1:8080`.
-Add `-origins origins.example.json` to enable the Gradle Plugin Portal.
-An explicit `repo.maven.apache.org` entry replaces the built-in host options.
-The built-in Nexus-compatible path is not added if another repository or host already defines it.
-Add `-config` to set server options. An existing legacy Central repository is
-kept in place rather than duplicated.
-For remote clients, run behind a TLS
-reverse proxy and set `client_token_env` to the name of a secret environment variable
-if clients are to authenticate with a bearer token. GET `/healthz` is unauthenticated;
-`/metrics` uses the same authentication as downloads. Validate with `-check-config`.
+Point Gradle's Maven repository URL at
+`http://127.0.0.1:8081/repository/maven-public/`. For Maven, add this mirror
+under `<mirrors>` in `settings.xml`:
 
-## Policy
+```xml
+<mirror>
+  <id>mvnproxy</id>
+  <mirrorOf>central</mirrorOf>
+  <url>http://127.0.0.1:8081/repository/maven-public/</url>
+</mirror>
+```
 
-- A repository tries its `upstreams` in order. Each upstream's `source_urls`
-  list gives its base URLs in fetch order, with the preferred mirror first.
-  A URL object with `url` and `aliases` adds redirect matches without adding
-  fetch candidates. Use one fetch URL for equivalent endpoints. Built-in Central
-  prefers Google's Maven Central mirror, then uses one official Central URL.
-  Maven metadata and checksum files are proxied without merging or rewriting. Use upstream
-  `include` and `exclude` path regexes to keep private coordinates off public sources.
-- `proxies` is a list per upstream. Its default is `["direct"]`. Entries can be
-  `direct`, `env` (standard HTTP proxy environment), an HTTP(S) proxy URL, or
-  `env:VARIABLE_NAME` containing such a URL. The next egress is tried only on a
-  transport failure, not on an HTTP response. Use `ca_file` for additional trust
-  roots and either `username` + `password_env` or `bearer_token_env` for upstream auth.
-- Upstream and origin concurrency count in-flight HTTP requests, including
-  bodies. HTTPS uses HTTP/2 when negotiated. Each redirect hop is scheduled
-  against its destination origin; list permitted additional origins in
-  `redirect_origins`. Credentials are not forwarded to a different origin.
-  With `source_urls`, a 429 cools down that source and the responding origin,
-  but a later source on an independent origin can still serve the request.
-  A 429 is never retried through an alias or another egress proxy.
-  Legacy `url`/`mirrors` share a logical-upstream cooldown. Requests do not
-  sleep for `Retry-After`; cooldowns are held in memory.
-- Redirect targets inside any configured `source_urls` use that repository's
-  normal resolver. Both official Central hostnames use the same cache and
-  fetch order. Ambiguous matches,
-  query strings on matched URLs, and loops are rejected. Other destinations
-  still need an allowed origin. Neither the redirect response nor a duplicate
-  under the original path is stored.
-- A 404 or 410 ends a normal mirror lookup. GET caches this result per upstream
-  and path. If a source is marked `"origin": true`, an expired negative or
-  mutable positive entry is checked against that origin on the next request
-  for the file itself. No polling or metadata probes are added. Upstreams
-  marked `immutable_releases` serve cached fixed releases without time-based
-  freshness checks, subject to upstream cache directives. Published release files use
-  `release_negative_ttl` (48h), regardless of extension or POM packaging. The
-  proxy must already have evidence of that version from the same upstream:
-  its POM or a fresh Maven version index listing the version. Classifying a
-  miss makes no additional upstream requests.
-- SNAPSHOTs, metadata, and unverified releases use `negative_ttl` (5m).
-  Override unverified release files separately with
-  `unverified_release_negative_ttl` if delaying discovery of new releases
-  is acceptable. The release policy overrides survive restarts and take
-  eviction priority over ordinary misses. Hits do not extend expiry.
-  Set `release_negative_ttl: "0s"` to disable its override or
-  `negative_ttl: "0s"` to disable caching misses entirely.
-- Use `known_absent` path regexes for authoritative operator rules. For
-  example, `^org/example/widget/1/widget-1[.]module$` skips a permanently
-  absent sidecar without any GET to that upstream.
-- Use a dedicated cache directory for each process. Committed entries are
-  evicted oldest-write-first by bytes/count. Allow additional space for up to
-  `max_fills × max_object_bytes` in-progress data. Incomplete transfers do
-  not become cache entries. Changing upstream access credentials or readership
-  may require clearing that cache directory before restart.
+Both `/repo.maven.apache.org/maven2/` and `/repo1.maven.org/maven2/` are
+alternate entrances to the same cache.
 
-## Eager checks API
+To run from source instead, use `go run .`. The native default is
+`127.0.0.1:8080`; use `MVNPROXY_LISTEN` or the server config to change it.
+
+## Configure other repositories
+
+Central is built in. Register extra origins in a JSON file; for example,
+[origins.example.json](origins.example.json) adds the Gradle Plugin Portal:
+
+```sh
+docker run -d --name mvnproxy \
+  -p 127.0.0.1:8081:8081 \
+  -v mvnproxy-data:/nexus-data \
+  --mount "type=bind,src=$PWD/origins.example.json,dst=/etc/mvnproxy/origins.json,readonly" \
+  ghcr.io/hkwi/mvnproxy:main -origins /etc/mvnproxy/origins.json
+```
+
+A key such as `"origin.example": {}` exposes `/origin.example/` and
+forwards the remaining path to that HTTPS origin. Use `mirrors` for fetch
+priority, `same_as` for equivalent hostnames, and `mounts` for extra
+client-facing paths. Use `maven_paths` for repository roots below a host
+root, such as `/maven2/`. An explicit `repo.maven.apache.org` entry replaces
+the built-in host options. Explicit mounts and legacy repositories take
+precedence over the built-in Nexus mount if they already own it.
+
+Use `-config` with [config.example.json](config.example.json) as a starting
+point for server-wide options, including `origin_concurrency` (default 8),
+`queue_timeout`, and cache limits. An explicit `listen` in that file
+overrides the container default. Add `-check-config` to validate options
+without starting a listener. The legacy `upstreams` and `repositories`
+format still works.
+
+## Operate the cache
+
+- Keep the service bound to localhost unless you intend to expose it.
+  For remote clients, run behind a TLS reverse proxy. Set `client_token_env`
+  to the name of a secret environment variable for bearer authentication.
+  `GET /healthz` is unauthenticated; `/metrics` uses download authentication.
+- A missing file in a known published release is cached for 48 hours by
+  default. The proxy requires evidence from the same upstream: a cached POM
+  or a fresh version index listing the release. Other misses are cached
+  for 5 minutes. This can delay discovery of a just-published release.
+- In legacy upstream configuration, `release_negative_ttl`,
+  `unverified_release_negative_ttl`, and `negative_ttl` tune these policies.
+  `known_absent` skips operator-defined path patterns entirely. Use
+  `include` and `exclude` to keep private coordinates off public sources.
+- Redirects to configured source URLs use their repository resolver.
+  Unmatched redirect destinations need an allowed origin. Upstream
+  credentials are never sent to another origin. The default outbound mode
+  is direct; use an upstream's `proxies` setting to opt into an egress proxy.
+- Use one cache directory per process. The disk cache evicts old entries by
+  write time as it reaches its size or entry limit. Budget extra disk space
+  for incomplete downloads (up to `max_fills × max_object_bytes`).
+
+### Earlier origin checks
 
 Set `admin_token_env` to the name of a dedicated bearer-token environment
-variable to enable `/admin/eager-checks`. GET lists registrations; PUT adds
-and DELETE removes one using the same JSON body:
+variable to enable `/admin/eager-checks`. GET lists registrations; PUT
+adds one and DELETE removes one, both using the same JSON body:
 
 ```json
 {"group_id":"org.example","artifact_id":"widget"}
 ```
 
-Registrations apply across repositories; omit `group_id` to match the artifact
-ID in any group. Existing registrations are loaded with their old repository
-scopes removed. Registered artifacts still use the same repository URL, cache
-and mirror order. Only a mirror-derived mutable response or missing file is
-checked with the configured origin before its usual TTL. Without a configured
-origin, the registration does not change upstream behavior.
-Origin-confirmed results are reused within their TTL and fixed-release hits
-are unaffected. Registration does not trigger any fetch by itself.
+Omit `group_id` to match the artifact ID in any group. Registrations apply
+across repositories. A mirror-derived mutable response or miss can be
+checked against the configured origin before expiry; fixed-release hits
+and still-fresh origin-confirmed results are unaffected. Registration does
+not trigger a fetch on its own.

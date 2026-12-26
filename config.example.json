@@ -1,5 +1,4 @@
 {
-  "listen": "127.0.0.1:8080",
   "cache_dir": "cache",
   "max_cache_bytes": 21474836480,
   "max_object_bytes": 536870912,

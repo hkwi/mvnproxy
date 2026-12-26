@@ -159,3 +159,16 @@ func TestBuiltinCentralDoesNotDuplicateLegacyCentral(t *testing.T) {
 		t.Fatalf("legacy redirect: %+v matched=%t", redirect, matched)
 	}
 }
+
+func TestListenDefaultCanBeSetForContainer(t *testing.T) {
+	t.Setenv("MVNPROXY_LISTEN", "0.0.0.0:8081")
+	origins := writeTestConfig(t, `{}`)
+	c, err := loadConfig("", origins)
+	if err != nil || c.Listen != "0.0.0.0:8081" {
+		t.Fatalf("environment default: listen=%q err=%v", c.Listen, err)
+	}
+	c, err = loadConfig(writeTestConfig(t, `{"listen":"127.0.0.1:9000"}`), origins)
+	if err != nil || c.Listen != "127.0.0.1:9000" {
+		t.Fatalf("server override: listen=%q err=%v", c.Listen, err)
+	}
+}
