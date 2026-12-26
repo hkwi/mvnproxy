@@ -50,7 +50,7 @@ The image listens on port **8081** and exposes Central at
 docker run -d --name mvnproxy \
   -p 127.0.0.1:8081:8081 \
   -v mvnproxy-data:/nexus-data \
-  ghcr.io/hkwi/mvnproxy:v0.1.2
+  ghcr.io/hkwi/mvnproxy:v0.2.0
 ```
 
 The image runs as UID/GID `200:200` and stores data under `/nexus-data`. If
@@ -88,7 +88,7 @@ docker run -d --name mvnproxy \
   -p 127.0.0.1:8081:8081 \
   -v mvnproxy-data:/nexus-data \
   --mount "type=bind,src=$PWD/origins.example.json,dst=/etc/mvnproxy/origins.json,readonly" \
-  ghcr.io/hkwi/mvnproxy:v0.1.2 -origins /etc/mvnproxy/origins.json
+  ghcr.io/hkwi/mvnproxy:v0.2.0 -origins /etc/mvnproxy/origins.json
 ```
 
 A key such as `"origin.example": {"maven_paths":["/maven2/"]}` allows requests
