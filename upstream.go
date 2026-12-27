@@ -252,7 +252,7 @@ func (g *gate) acquire(ctx context.Context, maxWait time.Duration) (func(), fail
 	}
 }
 
-func retryDeadline(s string, now time.Time, fallback time.Duration) time.Time {
+func retryDeadline(s string, now time.Time, upstreamWait, defaultCooldown time.Duration) time.Time {
 	s = strings.TrimSpace(s)
 	if s != "" {
 		digits := true
@@ -267,13 +267,10 @@ func retryDeadline(s string, now time.Time, fallback time.Duration) time.Time {
 			return now.Add(time.Duration(seconds) * time.Second)
 		}
 		if date, err := http.ParseTime(s); err == nil {
-			if date.Before(now) {
-				return now
-			}
-			return date
+			return maxDeadline(now, date)
 		}
 	}
-	return now.Add(fallback)
+	return now.Add(max(upstreamWait, defaultCooldown))
 }
 
 type upstreamClient struct {
@@ -454,11 +451,7 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 			if start := sent.Load(); start != nil && start.Before(now) {
 				upstreamWait = now.Sub(*start)
 			}
-			fallback := upstreamWait
-			if fallback == 0 {
-				fallback = s.defaultCooldown
-			}
-			until := retryDeadline(resp.Header.Get("Retry-After"), now, fallback)
+			until := retryDeadline(resp.Header.Get("Retry-After"), now, upstreamWait, s.defaultCooldown)
 			opened := g.pause(until)
 			source.pause(until)
 			s.metrics.rateLimited.Add(1)

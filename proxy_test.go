@@ -201,51 +201,41 @@ func TestRateLimitDoesNotRotateEgressOrAliases(t *testing.T) {
 	}
 }
 
-func TestRateLimitWithoutValidRetryAfterUsesUpstreamWait(t *testing.T) {
-	const dialDelay = 300 * time.Millisecond
-	const upstreamDelay = 60 * time.Millisecond
+func TestRateLimitUsesDefaultCooldownAsFallbackFloor(t *testing.T) {
 	for _, tc := range []struct {
-		proto      int
+		name       string
 		retryAfter string
-	}{{1, ""}, {2, "invalid"}} {
-		t.Run(fmt.Sprintf("HTTP%d", tc.proto), func(t *testing.T) {
-			replied := make(chan time.Time, 1)
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.ProtoMajor != tc.proto {
-					t.Errorf("upstream negotiated %s", r.Proto)
-				}
+		override   time.Duration
+		want       time.Duration
+	}{
+		{"missing", "", 0, 30 * time.Second},
+		{"invalid", "invalid", 12 * time.Second, 12 * time.Second},
+		{"below fallback floor", "10", 0, 10 * time.Second},
+		{"longer", "45", 0, 45 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			up := remote(t, func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
 				if tc.retryAfter != "" {
 					w.Header().Set("Retry-After", tc.retryAfter)
 				}
-				time.Sleep(upstreamDelay)
-				replied <- time.Now()
 				w.WriteHeader(http.StatusTooManyRequests)
-			}))
-			srv.EnableHTTP2 = tc.proto == 2
-			srv.StartTLS()
-			t.Cleanup(srv.Close)
-
-			c := testConfig(t, srv.URL, hostConfig{CAFile: testHostCA(t, srv)})
-			p, base, client := launch(t, c)
-			tr := p.hostNames.forHost(hostOf(srv.URL)).resolver.transports[0]
-			dial := tr.DialContext
-			tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-				select {
-				case <-time.After(dialDelay):
-					return dial(ctx, network, address)
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
+			})
+			c := testConfig(t, up)
+			if tc.override != 0 {
+				c.DefaultCooldown = duration(tc.override)
 			}
+			p, base, client := launch(t, c)
+			before := time.Now()
 			body(t, request(t, client, "HEAD", base+route+object, nil), 429)
-			until := p.destinations[origin(httpsHost(hostOf(srv.URL)))].deadline()
-			select {
-			case responseTime := <-replied:
-				if got := until.Sub(responseTime); got < upstreamDelay/2 || got >= dialDelay {
-					t.Errorf("post-response cooldown = %v; want about %v, excluding the %v dial delay", got, upstreamDelay, dialDelay)
-				}
-			default:
-				t.Fatal("upstream never returned a 429")
+			until := p.destinations[origin(httpsHost(hostOf(up)))].deadline()
+			if until.Before(before.Add(tc.want)) || until.After(time.Now().Add(tc.want)) {
+				t.Fatalf("cooldown deadline %v after request start; want about %v", until.Sub(before), tc.want)
+			}
+			body(t, request(t, client, "GET", base+route+"other.jar", nil), 429)
+			if calls.Load() != 1 {
+				t.Fatalf("upstream called %d times during cooldown, want 1", calls.Load())
 			}
 		})
 	}
@@ -384,7 +374,6 @@ func TestStaleRevalidationAndCooldown(t *testing.T) {
 			}
 			w.WriteHeader(304)
 		default:
-			w.Header().Set("Retry-After", "10")
 			w.WriteHeader(429)
 		}
 	})
@@ -436,12 +425,17 @@ func TestRetryAfterForms(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
 	for header, expected := range map[string]time.Duration{
 		"5": 5 * time.Second, "0": 0, "": time.Minute, "-1": time.Minute, "n/a": time.Minute,
+		"90": 90 * time.Second,
+		now.Add(90 * time.Second).Format(http.TimeFormat):  90 * time.Second,
 		now.Add(25 * time.Second).Format(http.TimeFormat):  25 * time.Second,
 		now.Add(-25 * time.Second).Format(http.TimeFormat): 0,
 	} {
-		if got := retryDeadline(header, now, time.Minute).Sub(now); got != expected {
+		if got := retryDeadline(header, now, 36*time.Millisecond, time.Minute).Sub(now); got != expected {
 			t.Errorf("%q: got %v, want %v", header, got, expected)
 		}
+	}
+	if want := 90 * time.Second; retryDeadline("", now, want, time.Minute).Sub(now) != want {
+		t.Fatal("fallback shortened the measured upstream wait")
 	}
 }
 
