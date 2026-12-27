@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/xml"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -51,7 +52,17 @@ func (p *proxy) cacheableMiss(ctx context.Context, target originObject, result u
 	}
 	return &absence{
 		CheckedAt: result.checkedAt, Until: until, Endpoint: result.endpoint, Target: result.target,
+		MustRevalidate: result.mustRevalidate,
 	}, durable
+}
+
+func (p *proxy) withStaleMiss(r *originResolver, miss absence, fail failure) failure {
+	if miss.MustRevalidate || !r.hasEndpoint(miss.Endpoint) || time.Now().Before(miss.Until) ||
+		!r.mayServeStaleUntil(miss.Until, fail) {
+		return fail
+	}
+	p.metrics.negativeHits.Add(1)
+	return failure{status: http.StatusNotFound, stale: true}
 }
 
 func (p *proxy) rememberMiss(ctx context.Context, target originObject, key string, result upstreamResult) {

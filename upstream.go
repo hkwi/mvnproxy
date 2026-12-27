@@ -223,11 +223,12 @@ func (c *cooldown) pause(until time.Time) (opened bool) {
 type failure struct {
 	status int
 	until  time.Time
+	stale  bool
 }
 
 func (g *gate) acquire(ctx context.Context, maxWait time.Duration) (func(), failure) {
 	if until := g.deadline(); until.After(time.Now()) {
-		return nil, failure{http.StatusTooManyRequests, until}
+		return nil, failure{status: http.StatusTooManyRequests, until: until}
 	}
 	ctx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
@@ -236,7 +237,7 @@ func (g *gate) acquire(ctx context.Context, maxWait time.Duration) (func(), fail
 		release := func() { <-g.slots }
 		if until := g.deadline(); until.After(time.Now()) {
 			release()
-			return nil, failure{http.StatusTooManyRequests, until}
+			return nil, failure{status: http.StatusTooManyRequests, until: until}
 		}
 		if ctx.Err() != nil {
 			release()
@@ -245,7 +246,7 @@ func (g *gate) acquire(ctx context.Context, maxWait time.Duration) (func(), fail
 		return release, failure{}
 	case <-ctx.Done():
 		if until := g.deadline(); until.After(time.Now()) {
-			return nil, failure{http.StatusTooManyRequests, until}
+			return nil, failure{status: http.StatusTooManyRequests, until: until}
 		}
 		return nil, failure{status: http.StatusServiceUnavailable}
 	}
@@ -298,14 +299,15 @@ func (b *inheritedBody) Close() error {
 }
 
 type upstreamResult struct {
-	response   *http.Response
-	cached     diskEntry
-	cachedMiss bool
-	checkedAt  time.Time
-	redirect   *redirectedObject
-	target     string
-	endpoint   string
-	failure    failure
+	response       *http.Response
+	cached         diskEntry
+	cachedMiss     bool
+	mustRevalidate bool
+	checkedAt      time.Time
+	redirect       *redirectedObject
+	target         string
+	endpoint       string
+	failure        failure
 }
 
 func (s *upstreamClient) endpoint(ctx context.Context, object originObject, source sourceEndpoint, method string, old *record, budget int) upstreamResult {
@@ -379,7 +381,7 @@ func (s *upstreamClient) endpoint(ctx context.Context, object originObject, sour
 
 func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver, source *cooldown, target *url.URL, method, key string, old *record) (*http.Response, failure) {
 	if until := source.deadline(); until.After(time.Now()) {
-		return nil, failure{http.StatusTooManyRequests, until}
+		return nil, failure{status: http.StatusTooManyRequests, until: until}
 	}
 	dest := origin(target)
 	g := s.destinations[dest]
@@ -410,7 +412,7 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 	for i, transport := range egress.transports {
 		if until := maxDeadline(source.deadline(), g.deadline()); until.After(time.Now()) {
 			release()
-			return nil, failure{http.StatusTooManyRequests, until}
+			return nil, failure{status: http.StatusTooManyRequests, until: until}
 		}
 		if ctx.Err() != nil {
 			break
@@ -474,7 +476,7 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 					s.log.Warn("shared upstream cooldown update failed", "origin", dest, "error", err)
 				}
 			}
-			return nil, failure{http.StatusTooManyRequests, until}
+			return nil, failure{status: http.StatusTooManyRequests, until: until}
 		}
 		resp.Body = &inheritedBody{ReadCloser: resp.Body, release: release}
 		return resp, failure{}

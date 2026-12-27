@@ -155,21 +155,20 @@ func TestCombinedReleasePinsMavenRootAndCoalescesDiscovery(t *testing.T) {
 	}
 }
 
-func TestCombinedMirrorNegativeExpiresWithoutChangingGAVRoute(t *testing.T) {
+func TestCombinedRevalidatesExpiredMirrorMissAtPinnedOrigin(t *testing.T) {
 	var mirrorCalls, authorityCalls, otherCalls atomic.Int64
-	var available atomic.Bool
-	authority := remote(t, func(w http.ResponseWriter, _ *http.Request) {
+	authority := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		authorityCalls.Add(1)
-		w.WriteHeader(http.StatusNotFound)
+		if r.URL.Path != "/"+object {
+			t.Errorf("origin request %s; want %s", r.URL.Path, "/"+object)
+		}
+		fmt.Fprint(w, "artifact")
 	})
 	mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {
 		mirrorCalls.Add(1)
-		switch {
-		case r.URL.Path == "/"+releasePOM:
+		if r.URL.Path == "/"+releasePOM {
 			fmt.Fprint(w, "<project/>")
-		case available.Load():
-			fmt.Fprint(w, "artifact")
-		default:
+		} else {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
@@ -177,10 +176,7 @@ func TestCombinedMirrorNegativeExpiresWithoutChangingGAVRoute(t *testing.T) {
 		otherCalls.Add(1)
 		fmt.Fprint(w, "different repository")
 	})
-	c := testConfig(t, authority, hostConfig{
-		Mirrors:     []string{hostOf(mirror)},
-		NormalCache: &normalCacheConfig{NegativeRevalidation: "mirror-first"},
-	})
+	c := testConfig(t, authority, hostConfig{Mirrors: []string{hostOf(mirror)}})
 	testOrigin(c, other, secondMount, hostConfig{CAFile: c.hosts[hostOf(authority)].CAFile})
 	c = withCombinedTestMembers(c)
 	p, base, client := launch(t, c)
@@ -194,11 +190,10 @@ func TestCombinedMirrorNegativeExpiresWithoutChangingGAVRoute(t *testing.T) {
 	a := p.negative.peek(key)
 	a.Until = time.Now().Add(-time.Second)
 	p.negative.store(key, a, false)
-	available.Store(true)
 	if got := body(t, request(t, client, "GET", base+combinedMount+object, nil), 200); got != "artifact" {
 		t.Fatalf("after expiry: got %q", got)
 	}
-	if mirrorCalls.Load() != 3 || authorityCalls.Load() != 0 || otherCalls.Load() != 0 {
+	if mirrorCalls.Load() != 2 || authorityCalls.Load() != 1 || otherCalls.Load() != 0 {
 		t.Fatalf("expired miss: mirror=%d authority=%d other=%d", mirrorCalls.Load(), authorityCalls.Load(), otherCalls.Load())
 	}
 }
@@ -233,6 +228,36 @@ func TestCombinedDoesNotPinThroughUpstreamErrors(t *testing.T) {
 				t.Fatalf("failed search assigned a route or tried another member: %v %v calls=%d", routes, err, otherCalls.Load())
 			}
 		})
+	}
+}
+
+func TestCombinedStalePOMDoesNotPickAnotherMember(t *testing.T) {
+	var firstCalls, otherCalls atomic.Int64
+	first := remote(t, func(w http.ResponseWriter, _ *http.Request) {
+		if firstCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusNotFound)
+		} else {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}
+	})
+	other := remote(t, func(w http.ResponseWriter, _ *http.Request) {
+		otherCalls.Add(1)
+		fmt.Fprint(w, "<project/>")
+	})
+	c := testConfig(t, first)
+	testOrigin(c, other, secondMount, hostConfig{CAFile: c.hosts[hostOf(first)].CAFile})
+	p, base, client := launch(t, withCombinedTestMembers(c))
+	body(t, request(t, client, "GET", base+route+releasePOM, nil), 404)
+	key := mountObject(p.combinedRepositories[0].members[0], releasePOM).cacheKey()
+	miss := p.negative.peek(key)
+	miss.Until = time.Now().Add(-time.Second)
+	p.negative.store(key, miss, false)
+
+	res := request(t, client, "GET", base+combinedMount+object, nil)
+	body(t, res, 404)
+	if res.Header.Get("X-Cache") != "STALE" || firstCalls.Load() != 2 || otherCalls.Load() != 0 {
+		t.Fatalf("cache=%q first=%d other=%d", res.Header.Get("X-Cache"), firstCalls.Load(), otherCalls.Load())
 	}
 }
 

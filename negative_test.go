@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,9 +10,100 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestNegativeStaleIfError(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		shared       bool
+		age          time.Duration
+		disabled     bool
+		cacheControl string
+		upstream     int
+		stale        bool
+	}{
+		{name: "disk 429", upstream: 429, stale: true},
+		{name: "shared 429", shared: true, upstream: 429, stale: true},
+		{name: "upstream 503", upstream: 503, stale: true},
+		{name: "past stale window", age: 25 * time.Hour, upstream: 429},
+		{name: "disabled", disabled: true, upstream: 429},
+		{name: "must revalidate", cacheControl: "must-revalidate", upstream: 429},
+		{name: "proxy revalidate", shared: true, cacheControl: "proxy-revalidate", upstream: 429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			up := remote(t, func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 1 {
+					w.Header().Set("Cache-Control", tc.cacheControl)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(tc.upstream)
+			})
+			c := testConfig(t, up)
+			if tc.disabled {
+				zero := duration(0)
+				c.hosts[hostOf(up)].StaleIfError = &zero
+			}
+			if tc.shared {
+				_, c.S3Cache = testS3(t)
+			}
+			p, base, client := launch(t, c)
+			body(t, request(t, client, "GET", base+route+object, nil), 404)
+
+			ctx := context.Background()
+			r := p.hostNames.forHost(hostOf(up)).resolver
+			key := r.objectKey(object)
+			snap, err := p.readCache(ctx, r, key)
+			if err != nil || snap.miss.Until.IsZero() ||
+				snap.miss.MustRevalidate != (tc.cacheControl != "") {
+				t.Fatalf("negative cache entry = %+v, err=%v", snap.miss, err)
+			}
+			miss := snap.miss
+			lifetime := miss.Until.Sub(miss.CheckedAt)
+			miss.Until = time.Now().Add(-time.Minute - tc.age)
+			miss.CheckedAt = miss.Until.Add(-lifetime)
+			if tc.shared {
+				if ok, err := p.shared.put(ctx, key, snap.etag, s3Record{Negative: &miss}, nil); !ok || err != nil {
+					t.Fatalf("expire shared miss: stored=%v err=%v", ok, err)
+				}
+			} else {
+				p.negative.store(key, miss, false)
+			}
+
+			for _, method := range []string{"GET", "HEAD"} {
+				res := request(t, client, method, base+route+object, nil)
+				if tc.stale {
+					body(t, res, 404)
+					if res.Header.Get("X-Cache") != "STALE" || res.Header.Get("Warning") == "" ||
+						res.Header.Get("Cache-Control") != "no-store" || res.Header.Get("Retry-After") != "" {
+						t.Fatalf("%s: stale miss headers %v", method, res.Header)
+					}
+				} else {
+					body(t, res, 429)
+					if res.Header.Get("X-Cache") == "STALE" {
+						t.Fatalf("%s: unexpected stale response", method)
+					}
+				}
+			}
+			wantCalls := int64(2)
+			if tc.upstream != 429 {
+				wantCalls = 3
+			}
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("upstream calls = %d, want %d", got, wantCalls)
+			}
+			snap, err = p.readCache(ctx, r, key)
+			if err != nil || !snap.miss.Until.Equal(miss.Until) || !snap.miss.CheckedAt.Equal(miss.CheckedAt) {
+				t.Fatalf("stale handling rewrote the negative cache entry: %+v, err=%v", snap.miss, err)
+			}
+		})
+	}
+}
 
 func TestPackagingDoesNotHidePresentJAR(t *testing.T) {
 	const dir = "org/example/widget/1/widget-1"

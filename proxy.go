@@ -263,6 +263,9 @@ func (p *proxy) replyFailure(w http.ResponseWriter, fail failure) {
 
 func writeFailure(w http.ResponseWriter, fail failure) {
 	w.Header().Set("Cache-Control", "no-store")
+	if fail.stale {
+		setStaleHeaders(w.Header())
+	}
 	if fail.status == http.StatusTooManyRequests {
 		left := time.Until(fail.until)
 		sec := max(int64(0), int64(left/time.Second))
@@ -351,12 +354,15 @@ func (r *originResolver) freshPositive(m mavenPath, cached record, eager bool) b
 
 func mayServeStale(entry diskEntry, target originObject, fail failure) bool {
 	r := target.host.resolver
-	if entry.file == nil || r.staleIfError <= 0 ||
-		hasDirective(entry.meta.CacheControl, "no-cache", "must-revalidate", "proxy-revalidate") ||
-		(fail.status != http.StatusTooManyRequests && fail.status < 500) {
+	if entry.file == nil || hasDirective(entry.meta.CacheControl, "no-cache", "must-revalidate", "proxy-revalidate") {
 		return false
 	}
-	return time.Since(entry.meta.StoredAt)-r.lifetime(target.mavenPath(), false) <= r.staleIfError
+	return r.mayServeStaleUntil(entry.meta.StoredAt.Add(r.lifetime(target.mavenPath(), false)), fail)
+}
+
+func (r *originResolver) mayServeStaleUntil(until time.Time, fail failure) bool {
+	return (fail.status == http.StatusTooManyRequests || fail.status >= 500) &&
+		!until.IsZero() && r.staleIfError > 0 && time.Since(until) <= r.staleIfError
 }
 
 func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, target originObject) {
@@ -408,7 +414,7 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, target origi
 			return
 		}
 		if result.response == nil {
-			p.replyFailure(w, result.failure)
+			p.replyFailure(w, p.withStaleMiss(r, snap.miss, result.failure))
 			return
 		}
 		defer result.response.Body.Close()
@@ -449,8 +455,7 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 	}
 	freshMiss := now.Before(miss.Until)
 	eagerCheckDue := registered && (miss.Endpoint != u.authority.id || !now.Before(miss.CheckedAt.Add(u.eagerCache.negative)))
-	recheckAtOrigin := eagerCheckDue || (!freshMiss && !u.normalCache.mirrorFirstForMisses)
-	originOnly := !miss.Until.IsZero() && recheckAtOrigin ||
+	originOnly := !miss.Until.IsZero() && (!freshMiss || eagerCheckDue) ||
 		old != nil && m.mutable()
 	if freshMiss && !originOnly {
 		p.metrics.negativeHits.Add(1)
@@ -553,12 +558,14 @@ func (p *proxy) trySource(ctx context.Context, target originObject, source sourc
 		}
 	case http.StatusNotFound, http.StatusGone:
 		resp.Body.Close()
-		if !mayStore(resp.Header) || hasDirective(strings.Join(resp.Header.Values("Cache-Control"), ", "), "no-cache") {
+		cacheControl := strings.Join(resp.Header.Values("Cache-Control"), ", ")
+		if !mayStore(resp.Header) || hasDirective(cacheControl, "no-cache") {
 			result.target = ""
 		}
 		return upstreamResult{
 			endpoint: result.endpoint, target: result.target, checkedAt: time.Now(),
-			failure: failure{status: http.StatusNotFound},
+			mustRevalidate: hasDirective(cacheControl, "must-revalidate", "proxy-revalidate"),
+			failure:        failure{status: http.StatusNotFound},
 		}, false
 	}
 	resp.Body.Close()
@@ -602,7 +609,6 @@ func setHeaders(w http.ResponseWriter, r record, label string) {
 	h.Set("Content-Type", r.ContentType)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	h.Set("X-Cache", label)
 	if r.ETag != "" {
 		h.Set("ETag", r.ETag)
 	}
@@ -610,11 +616,19 @@ func setHeaders(w http.ResponseWriter, r record, label string) {
 		h.Set("Last-Modified", r.LastModified)
 	}
 	if label == "STALE" {
-		h.Set("Warning", `110 maven-cache-proxy "Response is stale"`)
+		setStaleHeaders(h)
 		h.Set("Cache-Control", "no-cache")
-	} else if r.CacheControl != "" {
+		return
+	}
+	h.Set("X-Cache", label)
+	if r.CacheControl != "" {
 		h.Set("Cache-Control", r.CacheControl)
 	}
+}
+
+func setStaleHeaders(h http.Header) {
+	h.Set("X-Cache", "STALE")
+	h.Set("Warning", `110 maven-cache-proxy "Response is stale"`)
 }
 
 func serveEntry(w http.ResponseWriter, req *http.Request, object string, entry diskEntry, label string) {

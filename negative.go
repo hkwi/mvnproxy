@@ -22,10 +22,11 @@ type negativeEntry struct {
 }
 
 type absence struct {
-	CheckedAt time.Time `json:"checked_at"`
-	Until     time.Time `json:"until"`
-	Endpoint  string    `json:"endpoint"`
-	Target    string    `json:"target,omitempty"`
+	CheckedAt      time.Time `json:"checked_at"`
+	Until          time.Time `json:"until"`
+	Endpoint       string    `json:"endpoint"`
+	Target         string    `json:"target,omitempty"`
+	MustRevalidate bool      `json:"must_revalidate,omitempty"`
 }
 
 type negativeCache struct {

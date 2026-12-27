@@ -226,10 +226,9 @@ settings even if another route accessed it as a mirror. Reuse keeps the
 original check time and does not replace an origin check required by the
 receiving route.
 
-A mirror 404 is normally accepted as a repository miss. With
-`normal_cache.negative_revalidation: "mirror-first"`, an expired miss follows
-the usual mirror-first lookup instead of checking the origin directly
-(`"origin"`, the default). This option does not change eager origin checks.
+An expired cached hit or miss may be served as `STALE` when revalidation
+fails with HTTP 429 or a server error, within `stale_if_error`. Serving it
+does not renew its TTL.
 
 | Cached result | `normal_cache` default | `eager_cache` default after origin confirmation |
 | --- | --- | --- |

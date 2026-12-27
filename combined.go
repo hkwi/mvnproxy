@@ -211,7 +211,7 @@ func (p *proxy) discoverGAV(ctx context.Context, repo *combinedRepository, key, 
 		state := awaitGAVProbe(ctx, f)
 		if state.failure.status != 0 {
 			f.release()
-			if state.failure.status == http.StatusNotFound {
+			if state.failure.status == http.StatusNotFound && !state.failure.stale {
 				continue
 			}
 			return selection{failure: state.failure}

@@ -19,8 +19,7 @@
       "snapshot_ttl": "24h",
       "negative_ttl": "24h",
       "release_negative_ttl": "48h",
-      "unverified_release_negative_ttl": "48h",
-      "negative_revalidation": "mirror-first"
+      "unverified_release_negative_ttl": "48h"
     },
     "eager_cache": {
       "metadata_ttl": "5m",

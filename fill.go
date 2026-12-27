@@ -197,7 +197,7 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, bu
 				p.invalidateLocal(key)
 			}
 		}
-		return result.failure
+		return p.withStaleMiss(r, snap.miss, result.failure)
 	}
 	var meta record
 	var reader io.Reader
