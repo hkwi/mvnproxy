@@ -61,14 +61,15 @@ func (r *originResolver) mavenPath(object string) mavenPath {
 type proxy struct {
 	serverConfig
 	*upstreamClient
-	ctx          context.Context
-	cache        *diskCache
-	shared       *s3Cache
-	eagerChecks  *eagerCheckRegistry
-	instances    []*originResolver
-	clientMounts clientMounts
-	negative     *negativeCache
-	sourcePeers  map[sourcePeerKey][]*originResolver
+	ctx                 context.Context
+	cache               *diskCache
+	shared              *s3Cache
+	eagerChecks         *eagerCheckRegistry
+	instances           []*originResolver
+	clientMounts        clientMounts
+	virtualRepositories []*virtualRepository
+	negative            *negativeCache
+	sourcePeers         map[sourcePeerKey][]*originResolver
 
 	fillsMu     sync.Mutex
 	workers     sync.WaitGroup
@@ -84,11 +85,16 @@ func newProxy(ctx context.Context, c config, logger *slog.Logger) (*proxy, error
 	if err != nil {
 		return nil, err
 	}
+	virtual, err := compileVirtualRepositories(c.VirtualRepositories, routes.mounts)
+	if err != nil {
+		return nil, err
+	}
 	p := &proxy{
 		serverConfig: c.serverConfig,
 		ctx:          ctx, instances: routes.instances,
 		fills: make(map[string]*fill), clientMounts: routes.mounts,
-		sourcePeers: indexSourcePeers(routes),
+		virtualRepositories: virtual,
+		sourcePeers:         indexSourcePeers(routes),
 		upstreamClient: &upstreamClient{
 			queueTimeout: time.Duration(c.QueueTimeout), defaultCooldown: time.Duration(c.DefaultCooldown),
 			destinations: make(map[string]*gate), hostNames: routes.names, log: logger, metrics: &metrics{},
@@ -133,6 +139,9 @@ func (p *proxy) openStorage() error {
 	if err == nil {
 		p.eagerChecks, err = openEagerCheckRegistry(p.CacheDir, p.cache.stage)
 	}
+	if err == nil && len(p.virtualRepositories) != 0 {
+		err = os.MkdirAll(p.virtualRouteDir(), 0700)
+	}
 	return err
 }
 
@@ -165,7 +174,8 @@ func (p *proxy) awaitWorkers(ctx context.Context) {
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	host, object, ok := p.clientMounts.lookup(req.URL.Path)
-	if ok {
+	virtual, relative := p.lookupVirtual(req.URL.Path)
+	if ok || virtual != nil {
 		p.metrics.repositoryUsage.add(time.Now())
 	}
 	if req.URL.Path == eagerChecksPath && req.URL.RawPath == "" {
@@ -188,21 +198,31 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
-	if !ok {
+	if !ok && virtual == nil {
 		writeFailure(w, failure{status: http.StatusNotFound})
 		return
+	}
+	if virtual != nil {
+		object = relative
 	}
 	if !validPath(object) || req.URL.RawPath != "" || req.URL.RawQuery != "" || req.URL.ForceQuery {
 		writeFailure(w, failure{status: http.StatusBadRequest})
 		return
 	}
-	r := host.resolver
-	if _, allowed := r.matchMavenRoot(object); !allowed {
+	if virtual != nil {
+		p.serveVirtual(w, req, virtual, object)
+		return
+	}
+	p.serveOrigin(w, req, originObject{host: host, path: object})
+}
+
+func (p *proxy) serveOrigin(w http.ResponseWriter, req *http.Request, target originObject) {
+	r, object := target.host.resolver, target.path
+	if _, allowed := r.matchMavenRoot(object); !allowed || !validPath(object) {
 		writeFailure(w, failure{status: http.StatusNotFound})
 		return
 	}
 	p.metrics.requests.Add(1)
-	target := originObject{host: host, path: object}
 	if req.Method == http.MethodHead {
 		p.serveHead(w, req, target)
 		return
@@ -413,7 +433,7 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 	if ctx.Err() != nil {
 		return resolved{upstreamResult: upstreamResult{failure: failure{status: http.StatusGatewayTimeout}}}
 	}
-	if len(u.include) != 0 && !matches(u.include, object) || matches(u.exclude, object) {
+	if !u.includes(object) {
 		return missResult
 	}
 	if matches(u.absent, object) {
@@ -429,7 +449,8 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 	}
 	freshMiss := now.Before(miss.Until)
 	eagerCheckDue := registered && (miss.Endpoint != u.authority.id || !now.Before(miss.CheckedAt.Add(u.eagerCache.negative)))
-	originOnly := !miss.Until.IsZero() && (!freshMiss || eagerCheckDue) ||
+	recheckAtOrigin := eagerCheckDue || (!freshMiss && !u.normalCache.mirrorFirstForMisses)
+	originOnly := !miss.Until.IsZero() && recheckAtOrigin ||
 		old != nil && m.mutable()
 	if freshMiss && !originOnly {
 		p.metrics.negativeHits.Add(1)
@@ -447,7 +468,7 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 		if result.cachedMiss {
 			p.metrics.negativeHits.Add(1)
 		}
-		if method == http.MethodGet && p.shared == nil {
+		if p.shared == nil {
 			p.rememberMiss(ctx, target, key, result)
 		}
 	} else if result.failure.status != 0 && freshMiss && originOnly {

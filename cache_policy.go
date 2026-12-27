@@ -14,6 +14,7 @@ type normalCacheConfig struct {
 	NegativeTTL                  *duration `json:"negative_ttl,omitempty"`
 	ReleaseNegativeTTL           *duration `json:"release_negative_ttl,omitempty"`
 	UnverifiedReleaseNegativeTTL *duration `json:"unverified_release_negative_ttl,omitempty"`
+	NegativeRevalidation         string    `json:"negative_revalidation,omitempty"`
 }
 
 type eagerCacheConfig struct {
@@ -25,6 +26,7 @@ type eagerCacheConfig struct {
 type normalCachePolicy struct {
 	release, metadata, snapshot time.Duration
 	negative                    negativePolicy
+	mirrorFirstForMisses        bool
 }
 
 type eagerCachePolicy struct {
@@ -34,6 +36,9 @@ type eagerCachePolicy struct {
 func (c *normalCacheConfig) compile() (normalCachePolicy, error) {
 	if c == nil {
 		c = &normalCacheConfig{}
+	}
+	if c.NegativeRevalidation != "" && c.NegativeRevalidation != "origin" && c.NegativeRevalidation != "mirror-first" {
+		return normalCachePolicy{}, fmt.Errorf("normal_cache.negative_revalidation must be origin or mirror-first")
 	}
 	for _, option := range []struct {
 		name         string
@@ -52,10 +57,11 @@ func (c *normalCacheConfig) compile() (normalCachePolicy, error) {
 		}
 	}
 	return normalCachePolicy{
-		release:  ttl(c.ReleaseTTL, 7*24*time.Hour),
-		metadata: ttl(c.MetadataTTL, minNormalTTL),
-		snapshot: ttl(c.SnapshotTTL, minNormalTTL),
-		negative: newNegativePolicy(*c),
+		release:              ttl(c.ReleaseTTL, 7*24*time.Hour),
+		metadata:             ttl(c.MetadataTTL, minNormalTTL),
+		snapshot:             ttl(c.SnapshotTTL, minNormalTTL),
+		negative:             newNegativePolicy(*c),
+		mirrorFirstForMisses: c.NegativeRevalidation == "mirror-first",
 	}, nil
 }
 

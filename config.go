@@ -28,21 +28,22 @@ func (d *duration) UnmarshalJSON(b []byte) error {
 }
 
 type serverConfig struct {
-	Listen           string         `json:"listen"`
-	CacheDir         string         `json:"cache_dir"`
-	MaxCacheBytes    int64          `json:"max_cache_bytes"`
-	MaxObjectBytes   int64          `json:"max_object_bytes"`
-	MaxEntries       int            `json:"max_entries"`
-	MaxNegative      int            `json:"max_negative_entries"`
-	OriginConcurrent int            `json:"origin_concurrency"`
-	OriginTCPConns   int            `json:"origin_tcp_connections"`
-	ConnectTimeout   duration       `json:"connect_timeout"`
-	HeaderTimeout    duration       `json:"header_timeout"`
-	FetchTimeout     duration       `json:"fetch_timeout"`
-	QueueTimeout     duration       `json:"queue_timeout"`
-	DefaultCooldown  duration       `json:"default_cooldown"`
-	MaxRedirects     int            `json:"max_redirects"`
-	S3Cache          *s3CacheConfig `json:"s3_cache,omitempty"`
+	Listen              string                             `json:"listen"`
+	CacheDir            string                             `json:"cache_dir"`
+	MaxCacheBytes       int64                              `json:"max_cache_bytes"`
+	MaxObjectBytes      int64                              `json:"max_object_bytes"`
+	MaxEntries          int                                `json:"max_entries"`
+	MaxNegative         int                                `json:"max_negative_entries"`
+	OriginConcurrent    int                                `json:"origin_concurrency"`
+	OriginTCPConns      int                                `json:"origin_tcp_connections"`
+	ConnectTimeout      duration                           `json:"connect_timeout"`
+	HeaderTimeout       duration                           `json:"header_timeout"`
+	FetchTimeout        duration                           `json:"fetch_timeout"`
+	QueueTimeout        duration                           `json:"queue_timeout"`
+	DefaultCooldown     duration                           `json:"default_cooldown"`
+	MaxRedirects        int                                `json:"max_redirects"`
+	S3Cache             *s3CacheConfig                     `json:"s3_cache,omitempty"`
+	VirtualRepositories map[string]virtualRepositoryConfig `json:"virtual_repositories,omitempty"`
 }
 
 type config struct {

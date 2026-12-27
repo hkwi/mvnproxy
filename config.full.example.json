@@ -20,5 +20,11 @@
     "prefix": "maven",
     "read_timeout": "10s",
     "write_timeout": "25s"
+  },
+  "virtual_repositories": {
+    "/repository/combined/": {
+      "members": ["/repository/internal/", "/repository/maven-public/"],
+      "routing": "pin-release-gav"
+    }
   }
 }

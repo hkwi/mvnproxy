@@ -178,6 +178,10 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 	return u, nil
 }
 
+func (u *originResolver) includes(object string) bool {
+	return (len(u.include) == 0 || matches(u.include, object)) && !matches(u.exclude, object)
+}
+
 func matches(res []*regexp.Regexp, p string) bool {
 	for _, re := range res {
 		if re.MatchString(p) {
