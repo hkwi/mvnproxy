@@ -137,10 +137,10 @@ without starting a listener or contacting an origin:
 mvnproxy -check-config -config config.full.example.json -origins origins.full.example.json
 ```
 
-### Virtual repositories
+### Combined repositories
 
-In `-config`, a `virtual_repositories` entry mounts an ordered list of
-existing Maven-root mounts at a separate URL. A mirror is not a member.
+In `-config`, define combined repositories under `combined`. Each mounts an
+ordered list of existing Maven-root mounts at a separate URL. A mirror is not a member.
 The first member that serves the release POM owns that GAV. Only a miss
 advances discovery to the next member; rate limits and other errors do not.
 Once assigned, a missing JAR, module, or checksum does not change the owner.
@@ -150,7 +150,7 @@ These records are local to each replica, even with the shared S3 object cache.
 Changing the ordered member definitions or their path filters starts a new
 assignment namespace. Preserve this directory across restarts if you need
 stable routing, and budget separately for one small record per discovered GAV.
-For metadata, snapshots, and other non-release paths, the virtual mount uses
+For metadata, snapshots, and other non-release paths, the combined repository uses
 the first member only; it does not merge metadata or resolve version ranges
 across members.
 

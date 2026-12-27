@@ -61,15 +61,15 @@ func (r *originResolver) mavenPath(object string) mavenPath {
 type proxy struct {
 	serverConfig
 	*upstreamClient
-	ctx                 context.Context
-	cache               *diskCache
-	shared              *s3Cache
-	eagerChecks         *eagerCheckRegistry
-	instances           []*originResolver
-	clientMounts        clientMounts
-	virtualRepositories []*virtualRepository
-	negative            *negativeCache
-	sourcePeers         map[sourcePeerKey][]*originResolver
+	ctx                  context.Context
+	cache                *diskCache
+	shared               *s3Cache
+	eagerChecks          *eagerCheckRegistry
+	instances            []*originResolver
+	clientMounts         clientMounts
+	combinedRepositories []*combinedRepository
+	negative             *negativeCache
+	sourcePeers          map[sourcePeerKey][]*originResolver
 
 	fillsMu     sync.Mutex
 	workers     sync.WaitGroup
@@ -85,7 +85,7 @@ func newProxy(ctx context.Context, c config, logger *slog.Logger) (*proxy, error
 	if err != nil {
 		return nil, err
 	}
-	virtual, err := compileVirtualRepositories(c.VirtualRepositories, routes.mounts)
+	combined, err := compileCombinedRepositories(c.Combined, routes.mounts)
 	if err != nil {
 		return nil, err
 	}
@@ -93,8 +93,8 @@ func newProxy(ctx context.Context, c config, logger *slog.Logger) (*proxy, error
 		serverConfig: c.serverConfig,
 		ctx:          ctx, instances: routes.instances,
 		fills: make(map[string]*fill), clientMounts: routes.mounts,
-		virtualRepositories: virtual,
-		sourcePeers:         indexSourcePeers(routes),
+		combinedRepositories: combined,
+		sourcePeers:          indexSourcePeers(routes),
 		upstreamClient: &upstreamClient{
 			queueTimeout: time.Duration(c.QueueTimeout), defaultCooldown: time.Duration(c.DefaultCooldown),
 			destinations: make(map[string]*gate), hostNames: routes.names, log: logger, metrics: &metrics{},
@@ -139,8 +139,8 @@ func (p *proxy) openStorage() error {
 	if err == nil {
 		p.eagerChecks, err = openEagerCheckRegistry(p.CacheDir, p.cache.stage)
 	}
-	if err == nil && len(p.virtualRepositories) != 0 {
-		err = os.MkdirAll(p.virtualRouteDir(), 0700)
+	if err == nil && len(p.combinedRepositories) != 0 {
+		err = os.MkdirAll(p.combinedRouteDir(), 0700)
 	}
 	return err
 }
@@ -174,8 +174,8 @@ func (p *proxy) awaitWorkers(ctx context.Context) {
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	host, object, ok := p.clientMounts.lookup(req.URL.Path)
-	virtual, relative := p.lookupVirtual(req.URL.Path)
-	if ok || virtual != nil {
+	combined, relative := p.lookupCombined(req.URL.Path)
+	if ok || combined != nil {
 		p.metrics.repositoryUsage.add(time.Now())
 	}
 	if req.URL.Path == eagerChecksPath && req.URL.RawPath == "" {
@@ -198,19 +198,19 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
-	if !ok && virtual == nil {
+	if !ok && combined == nil {
 		writeFailure(w, failure{status: http.StatusNotFound})
 		return
 	}
-	if virtual != nil {
+	if combined != nil {
 		object = relative
 	}
 	if !validPath(object) || req.URL.RawPath != "" || req.URL.RawQuery != "" || req.URL.ForceQuery {
 		writeFailure(w, failure{status: http.StatusBadRequest})
 		return
 	}
-	if virtual != nil {
-		p.serveVirtual(w, req, virtual, object)
+	if combined != nil {
+		p.serveCombined(w, req, combined, object)
 		return
 	}
 	p.serveOrigin(w, req, originObject{host: host, path: object})

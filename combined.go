@@ -18,12 +18,12 @@ import (
 
 const pinReleaseGAV = "pin-release-gav"
 
-type virtualRepositoryConfig struct {
+type combinedRepositoryConfig struct {
 	Members []string `json:"members"`
 	Routing string   `json:"routing"`
 }
 
-type virtualRepository struct {
+type combinedRepository struct {
 	prefix, scope string
 	members       []clientMount
 
@@ -45,44 +45,45 @@ type selection struct {
 	failure
 }
 
-func compileVirtualRepositories(cfg map[string]virtualRepositoryConfig, mounts clientMounts) ([]*virtualRepository, error) {
-	var repos []*virtualRepository
+func compileCombinedRepositories(cfg map[string]combinedRepositoryConfig, mounts clientMounts) ([]*combinedRepository, error) {
+	var repos []*combinedRepository
 	for raw, options := range cfg {
 		prefix, ok := directoryPrefix(raw)
 		first, _, _ := strings.Cut(strings.TrimPrefix(prefix, "/"), "/")
 		if !ok || prefix == "/" || reservedMount(first) {
-			return nil, fmt.Errorf("invalid virtual repository mount %q", raw)
+			return nil, fmt.Errorf("invalid combined repository mount %q", raw)
 		}
 		if len(options.Members) == 0 || (options.Routing != "" && options.Routing != pinReleaseGAV) {
-			return nil, fmt.Errorf("virtual repository %q: expected members and routing %q", raw, pinReleaseGAV)
+			return nil, fmt.Errorf("combined repository %q: expected members and routing %q", raw, pinReleaseGAV)
 		}
 		for _, repo := range repos {
 			if overlappingMounts(repo.prefix, prefix) {
-				return nil, fmt.Errorf("virtual repository %q overlaps virtual mount %q", raw, repo.prefix)
+				return nil, fmt.Errorf("combined repository %q overlaps combined mount %q", raw, repo.prefix)
 			}
 		}
 		for _, mount := range mounts {
 			if overlappingMounts(mount.prefix, prefix) {
-				return nil, fmt.Errorf("virtual repository %q overlaps origin mount %q", raw, mount.prefix)
+				return nil, fmt.Errorf("combined repository %q overlaps origin mount %q", raw, mount.prefix)
 			}
 		}
-		repo := &virtualRepository{prefix: prefix, searches: make(map[string]*gavSearch)}
+		repo := &combinedRepository{prefix: prefix, searches: make(map[string]*gavSearch)}
+		// Keep the on-disk route keys stable across the configuration rename.
 		scope := []string{"virtual-release-v1", prefix}
 		seen := make(map[string]bool)
 		for _, rawMember := range options.Members {
 			member, ok := directoryPrefix(rawMember)
 			i := slices.IndexFunc(mounts, func(m clientMount) bool { return m.prefix == member })
 			if !ok || i < 0 {
-				return nil, fmt.Errorf("virtual repository %q: member %q is not an origin mount", raw, rawMember)
+				return nil, fmt.Errorf("combined repository %q: member %q is not an origin mount", raw, rawMember)
 			}
 			m := mounts[i]
 			r := m.target.resolver
 			if !slices.Contains(r.mavenPaths, m.objectPrefix) {
-				return nil, fmt.Errorf("virtual repository %q: member %q must mount an exact Maven root", raw, rawMember)
+				return nil, fmt.Errorf("combined repository %q: member %q must mount an exact Maven root", raw, rawMember)
 			}
 			id := r.objectKey(m.objectPrefix)
 			if seen[id] {
-				return nil, fmt.Errorf("virtual repository %q: duplicate member repository %q", raw, rawMember)
+				return nil, fmt.Errorf("combined repository %q: duplicate member repository %q", raw, rawMember)
 			}
 			seen[id] = true
 			repo.members = append(repo.members, m)
@@ -106,8 +107,8 @@ func overlappingMounts(a, b string) bool {
 	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 }
 
-func (p *proxy) lookupVirtual(path string) (*virtualRepository, string) {
-	for _, repo := range p.virtualRepositories {
+func (p *proxy) lookupCombined(path string) (*combinedRepository, string) {
+	for _, repo := range p.combinedRepositories {
 		if relative, ok := strings.CutPrefix(path, repo.prefix); ok {
 			return repo, relative
 		}
@@ -119,7 +120,7 @@ func mountObject(m clientMount, relative string) originObject {
 	return originObject{host: m.target, path: m.objectPrefix + relative}
 }
 
-func (p *proxy) serveVirtual(w http.ResponseWriter, req *http.Request, repo *virtualRepository, object string) {
+func (p *proxy) serveCombined(w http.ResponseWriter, req *http.Request, repo *combinedRepository, object string) {
 	m := classifyMavenPath(object)
 	if m.kind != mavenRelease {
 		p.serveOrigin(w, req, mountObject(repo.members[0], object))
@@ -141,7 +142,7 @@ func (p *proxy) serveVirtual(w http.ResponseWriter, req *http.Request, repo *vir
 	p.serveOrigin(w, req, mountObject(repo.members[selected.member], object))
 }
 
-func (p *proxy) selectGAV(ctx context.Context, repo *virtualRepository, pom string, wantPOM bool) selection {
+func (p *proxy) selectGAV(ctx context.Context, repo *combinedRepository, pom string, wantPOM bool) selection {
 	key := digest(pom)
 	repo.mu.Lock()
 	search := repo.searches[key]
@@ -184,8 +185,8 @@ func (p *proxy) selectGAV(ctx context.Context, repo *virtualRepository, pom stri
 	}
 }
 
-func (p *proxy) discoverGAV(ctx context.Context, repo *virtualRepository, key, pom string) selection {
-	file := filepath.Join(p.virtualRouteDir(), repo.scope, key[:2], key[2:])
+func (p *proxy) discoverGAV(ctx context.Context, repo *combinedRepository, key, pom string) selection {
+	file := filepath.Join(p.combinedRouteDir(), repo.scope, key[:2], key[2:])
 	member, err := readGAVRoute(file, len(repo.members))
 	switch {
 	case err == nil:
@@ -219,7 +220,7 @@ func (p *proxy) discoverGAV(ctx context.Context, repo *virtualRepository, key, p
 			f.release()
 			return p.gavStorageFailure(repo, key, err)
 		}
-		p.log.Debug("virtual repository GAV pinned", "mount", repo.prefix, "member", m.prefix, "pom", pom)
+		p.log.Debug("combined repository GAV pinned", "mount", repo.prefix, "member", m.prefix, "pom", pom)
 		label := state.label
 		if label == "" {
 			label = "MISS"
@@ -255,12 +256,12 @@ func awaitGAVProbe(ctx context.Context, f *fill) fillState {
 	return fillState{failure: failure{status: http.StatusGatewayTimeout}}
 }
 
-func (p *proxy) virtualRouteDir() string {
+func (p *proxy) combinedRouteDir() string {
 	return filepath.Join(p.CacheDir, "gav-routes")
 }
 
-func (p *proxy) gavStorageFailure(repo *virtualRepository, key string, err error) selection {
-	p.log.Error("virtual repository GAV route storage failed", "mount", repo.prefix, "key", key, "error", err)
+func (p *proxy) gavStorageFailure(repo *combinedRepository, key string, err error) selection {
+	p.log.Error("combined repository GAV route storage failed", "mount", repo.prefix, "key", key, "error", err)
 	return selection{failure: failure{status: http.StatusServiceUnavailable}}
 }
 
