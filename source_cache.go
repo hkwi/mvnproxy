@@ -96,7 +96,8 @@ func (p *proxy) reuseSource(ctx context.Context, object originObject, source sou
 		if life > 0 && time.Now().Before(miss.CheckedAt.Add(life)) {
 			return upstreamResult{
 				target: target, endpoint: source.id, checkedAt: miss.CheckedAt, cachedMiss: true,
-				failure: failure{status: http.StatusNotFound},
+				mustRevalidate: miss.MustRevalidate,
+				failure:        failure{status: http.StatusNotFound},
 			}
 		}
 		return upstreamResult{}
