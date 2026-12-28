@@ -337,6 +337,8 @@ func (s *upstreamClient) endpoint(ctx context.Context, object originObject, sour
 				return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 			}
 			if probe {
+				logResolution(ctx, resolutionStep{Event: "redirect", Origin: dest, ToOrigin: to,
+					Status: resp.StatusCode, Route: "direct", Outcome: "not_followed", Reason: "head_probe"})
 				return upstreamResult{}
 			}
 			if dest != to {
@@ -375,7 +377,7 @@ func (s *upstreamClient) storeCooldown(ctx context.Context, dest string, window 
 	}
 }
 
-func (s *upstreamClient) rejectCooldown(ctx context.Context, source *sourceCooldown, dest string) failure {
+func (s *upstreamClient) rejectCooldown(ctx context.Context, source *sourceCooldown, dest, method string) failure {
 	now := time.Now()
 	requested := dest
 	if blockedBy := source.blockedBy(now); blockedBy != "" {
@@ -391,13 +393,13 @@ func (s *upstreamClient) rejectCooldown(ctx context.Context, source *sourceCoold
 		s.log.Info("upstream circuit breaker extended", "origin", dest, "backoff_seconds", window.Backoff.Seconds(), "resume_at", until)
 		s.storeCooldown(ctx, dest, window)
 	}
-	logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Origin: requested, BlockedBy: dest, Reason: "cooldown", Rejections: rejected})
+	logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Method: method, Origin: requested, BlockedBy: dest, Reason: "cooldown", Rejections: rejected})
 	return failure{status: http.StatusTooManyRequests, until: until, cooldownRejections: rejected}
 }
 
 func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver, source *sourceCooldown, target *url.URL, method, key string, old *record) (*http.Response, failure) {
 	dest := origin(target)
-	if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+	if fail := s.rejectCooldown(ctx, source, dest, method); fail.status != 0 {
 		return nil, fail
 	}
 	g := s.destinations[dest]
@@ -409,29 +411,29 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 			return nil, storageUnavailable
 		}
 		g.pause(time.Now(), window)
-		if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+		if fail := s.rejectCooldown(ctx, source, dest, method); fail.status != 0 {
 			return nil, fail
 		}
 	}
 	release := g.acquire(ctx, s.queueTimeout)
 	if release == nil {
-		if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+		if fail := s.rejectCooldown(ctx, source, dest, method); fail.status != 0 {
 			return nil, fail
 		}
 		reason := "queue_timeout"
 		if ctx.Err() != nil {
 			reason = "context_done"
 		}
-		logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Origin: dest, Reason: reason})
+		logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Method: method, Origin: dest, Reason: reason})
 		return nil, failure{status: http.StatusServiceUnavailable}
 	}
 	for i, transport := range egress.transports {
-		if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+		if fail := s.rejectCooldown(ctx, source, dest, method); fail.status != 0 {
 			release()
 			return nil, fail
 		}
 		if ctx.Err() != nil {
-			logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Origin: dest, Reason: "context_done"})
+			logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Method: method, Origin: dest, Reason: "context_done"})
 			break
 		}
 		var sent atomic.Pointer[time.Time]
@@ -445,7 +447,7 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 		})
 		req, err := http.NewRequestWithContext(requestCtx, method, target.String(), nil)
 		if err != nil {
-			logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Origin: dest, Reason: "invalid_request"})
+			logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Method: method, Origin: dest, Reason: "invalid_request"})
 			break
 		}
 		req.Header.Set("User-Agent", "maven-cache-proxy/1")
@@ -466,13 +468,13 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 			if isTimeout(err) {
 				reason = "transport_timeout"
 			}
-			logResolution(ctx, resolutionStep{Event: "upstream_transport_error", Origin: dest, Reason: reason, WriteCompleted: &writeCompleted})
+			logResolution(ctx, resolutionStep{Event: "upstream_transport_error", Method: method, Origin: dest, Reason: reason, WriteCompleted: &writeCompleted})
 			s.log.Warn("upstream transport failed", "upstream", u.metricName, "origin", dest,
 				"egress_index", i, "error_type", fmt.Sprintf("%T", err), "timeout", isTimeout(err))
 			continue
 		}
 		u.stats.responses[dest].add(resp.StatusCode)
-		logResolution(ctx, resolutionStep{Event: "upstream_response", Origin: dest, Status: resp.StatusCode})
+		logResolution(ctx, resolutionStep{Event: "upstream_response", Method: method, Origin: dest, Status: resp.StatusCode})
 		if resp.StatusCode == http.StatusTooManyRequests {
 			now := time.Now()
 			var upstreamWait time.Duration

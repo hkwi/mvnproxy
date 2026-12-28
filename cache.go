@@ -23,19 +23,20 @@ const (
 )
 
 type record struct {
-	StoredAt     time.Time
-	Source       string
-	Target       string
-	Endpoint     string `json:",omitempty"`
-	ComponentID  string `json:",omitempty"`
-	Length       int64
-	ContentType  string
-	ETag         string
-	LastModified string
-	CacheControl string
-	RedirectURL  string        `json:",omitempty"`
-	RedirectCode int           `json:",omitempty"`
-	RedirectTTL  time.Duration `json:",omitempty"`
+	StoredAt             time.Time
+	Source               string
+	Target               string
+	Endpoint             string `json:",omitempty"`
+	ComponentID          string `json:",omitempty"`
+	Length               int64
+	ContentType          string
+	ETag                 string
+	LastModified         string
+	CacheControl         string
+	RedirectURL          string        `json:",omitempty"`
+	RedirectCode         int           `json:",omitempty"`
+	RedirectTTL          time.Duration `json:",omitempty"`
+	RedirectStaleAllowed bool          `json:",omitempty"`
 }
 
 type diskEntry struct {

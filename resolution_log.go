@@ -8,6 +8,7 @@ import (
 
 type resolutionStep struct {
 	Event          string `json:"event"`
+	Method         string `json:"method,omitempty"`
 	Host           string `json:"host,omitempty"`
 	Origin         string `json:"origin,omitempty"`
 	ToOrigin       string `json:"to_origin,omitempty"`
