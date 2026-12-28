@@ -89,6 +89,7 @@ func TestPositiveCacheRateLimitedStaleWindow(t *testing.T) {
 				logs.Reset()
 				switch {
 				case len(event.Resolution) == 0, event.Resolution[0].Route != "origin_only",
+					event.Resolution[0].Positive != "needs_revalidation",
 					event.Resolution[0].Reason != "mutable_cached_object":
 					t.Fatalf("unexpected source plan: %+v", event.Resolution)
 				}

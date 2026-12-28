@@ -523,7 +523,7 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 	now := time.Now()
 	selection := resolutionStep{Event: "source_plan", Host: target.host.name, Positive: "missing", Negative: "missing"}
 	if old != nil {
-		selection.Positive = "present_not_usable"
+		selection.Positive = "needs_revalidation"
 	}
 	if !u.hasEndpoint(miss.Endpoint) {
 		if !miss.Until.IsZero() {
