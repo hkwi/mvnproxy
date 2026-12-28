@@ -541,7 +541,7 @@ func (p *proxy) resolveUpstream(ctx context.Context, target originObject, method
 
 func (p *proxy) trySource(ctx context.Context, target originObject, source sourceEndpoint, method string, old *record, budget int) (upstreamResult, bool) {
 	u := target.host.resolver
-	result := p.endpoint(ctx, target, source, method, old, budget)
+	result := p.resolveRedirectCache(ctx, target, source, method, old, budget)
 	if result.redirect != nil {
 		result.endpoint = source.id
 		return result, false

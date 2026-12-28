@@ -32,6 +32,7 @@ type upstreamStats struct {
 }
 
 type metrics struct {
+	redirectCacheHits                                                                                                atomic.Uint64
 	s3Retries, s3Failures                                                                                            atomic.Uint64
 	repositoryUsage                                                                                                  repositoryUsage
 	requests, hits, fills, joined, negativeHits, upstreamRequests, redirects, routedRedirects, rateLimited, failures atomic.Uint64
@@ -63,6 +64,7 @@ func (m *metrics) serve(w http.ResponseWriter, cache *diskCache, activeFills int
 		{"requests", &m.requests}, {"hits", &m.hits}, {"fills", &m.fills},
 		{"joined", &m.joined}, {"negative_hits", &m.negativeHits}, {"upstream_requests", &m.upstreamRequests},
 		{"s3_cache_retries", &m.s3Retries}, {"s3_cache_failures", &m.s3Failures},
+		{"redirect_cache_hits", &m.redirectCacheHits},
 		{"negative_extended", &m.negativeExtended}, {"negative_durable", &m.negativeDurable},
 		{"negative_expired", &m.negativeExpired},
 		{"negative_evicted", &m.negativeEvicted}, {"redirects", &m.redirects}, {"routed_redirects", &m.routedRedirects}, {"upstream_429", &m.rateLimited}, {"failures", &m.failures},

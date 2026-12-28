@@ -271,12 +271,13 @@ type upstreamResult struct {
 	mustRevalidate bool
 	checkedAt      time.Time
 	redirect       *redirectedObject
+	redirectRecord record
 	target         string
 	endpoint       string
 	failure        failure
 }
 
-func (s *upstreamClient) endpoint(ctx context.Context, object originObject, source sourceEndpoint, method string, old *record, budget int) upstreamResult {
+func (s *upstreamClient) endpoint(ctx context.Context, object originObject, source sourceEndpoint, method string, old *record, budget int, probe bool) upstreamResult {
 	u := object.host.resolver
 	target := source.objectURL(object.path)
 	if object.exactURL != nil {
@@ -293,39 +294,35 @@ func (s *upstreamClient) endpoint(ctx context.Context, object originObject, sour
 		case 301, 302, 303, 307, 308:
 			next, err := resp.Location()
 			resp.Body.Close()
-			if err != nil || hops == budget || !httpURL(next) || next.User != nil ||
-				target.Scheme == "https" && next.Scheme != "https" {
+			if err != nil || hops == budget || !validRedirect(&target, next) {
 				s.log.Warn("redirect refused", "upstream", u.metricName, "origin", dest, "status", resp.StatusCode, "hops", hops+1)
 				return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 			}
 			to := origin(next)
 			fields := []any{"upstream", u.metricName, "from_origin", dest, "origin", to, "status", resp.StatusCode, "hops", hops + 1}
-			policy := object.redirectPolicy(to)
-			if policy == nil && object.exactURL != nil && dest == to {
-				policy = u
-			}
-			if route, matched := s.hostNames.redirect(next, policy); matched {
+			if route, matched := s.routedRedirect(object, &target, next); matched {
 				if route == nil {
 					s.log.Warn("redirect URL refused by origin resolver", fields...)
 					return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 				}
-				if route.host.resolver != u || route.path != object.path || route.exactURL != nil || object.exactURL != nil {
-					if dest != to {
-						s.log.Info("upstream redirect accepted", append(fields, "route", "origin")...)
-					}
-					route.hops = hops + 1
-					s.metrics.redirects.Add(1)
-					s.metrics.routedRedirects.Add(1)
-					return upstreamResult{redirect: route}
+				if dest != to {
+					s.log.Info("upstream redirect accepted", append(fields, "route", "origin")...)
 				}
-				if current := s.hostNames[dest]; current.resolver == u && current.name != route.host.name {
-					s.log.Warn("redirect to alias for the same cached object refused", fields...)
-					return upstreamResult{failure: failure{status: http.StatusBadGateway}}
+				route.hops = hops + 1
+				s.metrics.redirects.Add(1)
+				s.metrics.routedRedirects.Add(1)
+				result := upstreamResult{redirect: route}
+				if hops == 0 && object.exactURL == nil && route.exactURL == nil {
+					result.redirectRecord = redirectRecordFor(resp, next, u.sourceID, source.id, u.lifetime(object.mavenPath(), false))
 				}
+				return result
 			}
 			if !u.allowed[to] {
 				s.log.Warn("redirect origin is not allowed", fields...)
 				return upstreamResult{failure: failure{status: http.StatusBadGateway}}
+			}
+			if probe {
+				return upstreamResult{}
 			}
 			if dest != to {
 				s.log.Info("upstream redirect accepted", append(fields, "route", "direct")...)

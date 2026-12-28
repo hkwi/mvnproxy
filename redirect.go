@@ -73,6 +73,27 @@ func httpsHost(host string) *url.URL {
 	return &url.URL{Scheme: "https", Host: host}
 }
 
+func validRedirect(from, to *url.URL) bool {
+	return httpURL(to) && to.User == nil && (from.Scheme != "https" || to.Scheme == "https")
+}
+
+func (s *upstreamClient) routedRedirect(object originObject, from, to *url.URL) (*redirectedObject, bool) {
+	u := object.host.resolver
+	dest, target := origin(from), origin(to)
+	policy := object.redirectPolicy(target)
+	if policy == nil && object.exactURL != nil && dest == target {
+		policy = u
+	}
+	route, matched := s.hostNames.redirect(to, policy)
+	if route == nil || route.host.resolver != u || route.path != object.path || route.exactURL != nil || object.exactURL != nil {
+		return route, matched
+	}
+	if current := s.hostNames[dest]; current.resolver == u && current.name != route.host.name {
+		return nil, true
+	}
+	return nil, false
+}
+
 func (names originNames) redirect(target *url.URL, policy *originResolver) (*redirectedObject, bool) {
 	host, found := names[origin(target)]
 	if !found || (host.redirectOnly && policy == nil) {
