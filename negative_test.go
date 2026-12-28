@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,11 +27,15 @@ func TestNegativeStaleIfError(t *testing.T) {
 		cacheControl string
 		upstream     int
 		stale        bool
+		rateLimitTTL time.Duration
 	}{
 		{name: "disk 429", upstream: 429, stale: true},
 		{name: "shared 429", shared: true, upstream: 429, stale: true},
 		{name: "upstream 503", upstream: 503, stale: true},
 		{name: "past stale window", age: 25 * time.Hour, upstream: 429},
+		{name: "429 past ordinary stale window", age: 25 * time.Hour, upstream: 429, rateLimitTTL: 72 * time.Hour, stale: true},
+		{name: "past 429 stale window", age: 73 * time.Hour, upstream: 429, rateLimitTTL: 72 * time.Hour},
+		{name: "429 longer window still respects revalidation", age: 25 * time.Hour, upstream: 429, rateLimitTTL: 72 * time.Hour, cacheControl: "must-revalidate"},
 		{name: "disabled", disabled: true, upstream: 429},
 		{name: "must revalidate", cacheControl: "must-revalidate", upstream: 429},
 		{name: "proxy revalidate", shared: true, cacheControl: "proxy-revalidate", upstream: 429},
@@ -48,6 +55,10 @@ func TestNegativeStaleIfError(t *testing.T) {
 			if tc.disabled {
 				zero := duration(0)
 				c.hosts[hostOf(up)].StaleIfError = &zero
+			}
+			if tc.rateLimitTTL != 0 {
+				window := duration(tc.rateLimitTTL)
+				c.hosts[hostOf(up)].StaleIfRateLimited = &window
 			}
 			if tc.shared {
 				_, c.S3Cache = testS3(t)
@@ -75,8 +86,12 @@ func TestNegativeStaleIfError(t *testing.T) {
 				p.negative.store(key, miss, false)
 			}
 
+			var logs bytes.Buffer
+			h := withAccessLog(p, slog.New(slog.NewJSONHandler(&logs, nil)))
 			for _, method := range []string{"GET", "HEAD"} {
-				res := request(t, client, method, base+route+object, nil)
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest(method, route+object, nil))
+				res := w.Result()
 				if tc.stale {
 					body(t, res, 404)
 					if res.Header.Get("X-Cache") != "STALE" || res.Header.Get("Warning") == "" ||
@@ -88,6 +103,26 @@ func TestNegativeStaleIfError(t *testing.T) {
 					if res.Header.Get("X-Cache") == "STALE" {
 						t.Fatalf("%s: unexpected stale response", method)
 					}
+				}
+				var event struct {
+					Resolution []resolutionStep `json:"resolution"`
+				}
+				if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+					t.Fatal(err)
+				}
+				logs.Reset()
+				if len(event.Resolution) == 0 || event.Resolution[0].Route != "origin_only" ||
+					event.Resolution[0].Reason != "expired_negative_cache" || event.Resolution[0].Negative != "expired" {
+					t.Fatalf("unexpected source plan: %+v", event.Resolution)
+				}
+				found := false
+				for _, step := range event.Resolution {
+					if step.Event == "stale_decision" && step.CacheKind == "negative" {
+						found = step.Status == http.StatusNotFound && step.CacheAge != nil && (step.Outcome == "used") == tc.stale
+					}
+				}
+				if !found {
+					t.Fatalf("missing negative stale decision: %+v", event.Resolution)
 				}
 			}
 			wantCalls := int64(2)

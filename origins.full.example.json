@@ -26,7 +26,8 @@
       "snapshot_ttl": "1m",
       "negative_ttl": "5m"
     },
-    "stale_if_error": "24h"
+    "stale_if_error": "24h",
+    "stale_if_rate_limited": "72h"
   },
   "repo-alt.example": {
     "same_as": "repo.example"

@@ -56,9 +56,23 @@ func (p *proxy) cacheableMiss(ctx context.Context, target originObject, result u
 	}, durable
 }
 
-func (p *proxy) withStaleMiss(r *originResolver, miss absence, fail failure) failure {
-	if miss.MustRevalidate || !r.hasEndpoint(miss.Endpoint) || time.Now().Before(miss.Until) ||
-		!r.mayServeStaleUntil(miss.Until, fail) {
+func (p *proxy) withStaleMiss(ctx context.Context, host originHost, miss absence, fail failure) failure {
+	r := host.resolver
+	var reason string
+	switch {
+	case miss.Until.IsZero():
+		reason = "no_cached_entry"
+	case !r.hasEndpoint(miss.Endpoint):
+		reason = "invalid_cache_endpoint"
+	case miss.MustRevalidate:
+		reason = "cache_control_requires_revalidation"
+	case time.Now().Before(miss.Until):
+		reason = "negative_entry_still_fresh"
+	default:
+		reason = r.staleRefusalUntil(miss.Until, fail)
+	}
+	host.logStaleDecision(ctx, "negative", http.StatusNotFound, miss.CheckedAt, fail, staleRefusal{reason: reason})
+	if reason != "" {
 		return fail
 	}
 	p.metrics.negativeHits.Add(1)

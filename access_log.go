@@ -12,6 +12,16 @@ type accessResponse struct {
 	status      int
 	bytes       int64
 	writeFailed bool
+	rateLimit   failure
+	resolutions []*resolutionLog
+	coalesced   bool
+}
+
+func recordResolution(w http.ResponseWriter, log *resolutionLog, coalesced bool) {
+	if out, ok := w.(*accessResponse); ok {
+		out.resolutions = append(out.resolutions, log)
+		out.coalesced = out.coalesced || coalesced
+	}
 }
 
 func (w *accessResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -61,9 +71,34 @@ func withAccessLog(next http.Handler, log *slog.Logger) http.Handler {
 			if r.Method == http.MethodHead {
 				bodyBytes = 0
 			}
-			log.Info("http access", "method", r.Method, "path", path, "status", status, "bytes", bodyBytes,
-				"duration_ms", float64(time.Since(start))/float64(time.Millisecond),
-				"cache", out.Header().Get("X-Cache"), "aborted", aborted)
+			attrs := []slog.Attr{
+				slog.String("method", r.Method), slog.String("path", path), slog.Int("status", status),
+				slog.Int64("bytes", bodyBytes), slog.Float64("duration_ms", float64(time.Since(start))/float64(time.Millisecond)),
+				slog.String("cache", out.Header().Get("X-Cache")), slog.Bool("aborted", aborted),
+			}
+			if status == http.StatusTooManyRequests && out.rateLimit.status == status {
+				source := "upstream"
+				if count := out.rateLimit.cooldownRejections; count != 0 {
+					source = "circuit_breaker"
+					attrs = append(attrs, slog.Uint64("cooldown_rejections", count))
+				}
+				attrs = append(attrs, slog.String("rate_limit_source", source))
+			}
+			var steps []resolutionStep
+			var omitted int
+			for _, resolution := range out.resolutions {
+				steps, omitted = resolution.appendTo(steps, omitted)
+			}
+			if len(steps) > 0 {
+				attrs = append(attrs, slog.Any("resolution", steps))
+			}
+			if omitted > 0 {
+				attrs = append(attrs, slog.Int("resolution_steps_omitted", omitted))
+			}
+			if out.coalesced {
+				attrs = append(attrs, slog.Bool("coalesced", true))
+			}
+			log.LogAttrs(r.Context(), slog.LevelInfo, "http access", attrs...)
 		}()
 		next.ServeHTTP(out, r)
 		completed = true

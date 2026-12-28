@@ -14,21 +14,22 @@ import (
 )
 
 type hostConfig struct {
-	SameAs            string             `json:"same_as,omitempty"`
-	InstanceID        string             `json:"instance_id,omitempty"`
-	Mirrors           []string           `json:"mirrors,omitempty"`
-	Mounts            map[string]string  `json:"mounts,omitempty"`
-	MavenPaths        []string           `json:"maven_paths,omitempty"`
-	RedirectOrigins   []string           `json:"redirect_origins,omitempty"`
-	CAFile            string             `json:"ca_file,omitempty"`
-	Proxies           []string           `json:"proxies,omitempty"`
-	ImmutableReleases bool               `json:"immutable_releases,omitempty"`
-	Include           []string           `json:"include,omitempty"`
-	Exclude           []string           `json:"exclude,omitempty"`
-	KnownAbsent       []string           `json:"known_absent,omitempty"`
-	NormalCache       *normalCacheConfig `json:"normal_cache,omitempty"`
-	EagerCache        *eagerCacheConfig  `json:"eager_cache,omitempty"`
-	StaleIfError      *duration          `json:"stale_if_error,omitempty"`
+	SameAs             string             `json:"same_as,omitempty"`
+	InstanceID         string             `json:"instance_id,omitempty"`
+	Mirrors            []string           `json:"mirrors,omitempty"`
+	Mounts             map[string]string  `json:"mounts,omitempty"`
+	MavenPaths         []string           `json:"maven_paths,omitempty"`
+	RedirectOrigins    []string           `json:"redirect_origins,omitempty"`
+	CAFile             string             `json:"ca_file,omitempty"`
+	Proxies            []string           `json:"proxies,omitempty"`
+	ImmutableReleases  bool               `json:"immutable_releases,omitempty"`
+	Include            []string           `json:"include,omitempty"`
+	Exclude            []string           `json:"exclude,omitempty"`
+	KnownAbsent        []string           `json:"known_absent,omitempty"`
+	NormalCache        *normalCacheConfig `json:"normal_cache,omitempty"`
+	EagerCache         *eagerCacheConfig  `json:"eager_cache,omitempty"`
+	StaleIfError       *duration          `json:"stale_if_error,omitempty"`
+	StaleIfRateLimited *duration          `json:"stale_if_rate_limited,omitempty"`
 }
 
 const (

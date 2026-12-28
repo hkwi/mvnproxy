@@ -29,6 +29,7 @@ type fill struct {
 	refs int
 	keys []string // protected by proxy.fillsMu
 	fillState
+	resolution resolutionLog
 }
 
 func (f *fill) retain() {
@@ -144,15 +145,16 @@ func (p *proxy) join(target originObject) (*fill, bool) {
 func (p *proxy) runFill(f *fill, target originObject) failure {
 	ctx, cancel := context.WithTimeout(p.ctx, time.Duration(p.FetchTimeout))
 	defer cancel()
-	return p.fillOrigin(ctx, f, target, p.MaxRedirects)
+	return p.fillOrigin(withResolutionLog(ctx, &f.resolution), f, target, p.MaxRedirects)
 }
 
 func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, budget int) failure {
 	r, key := target.host.resolver, target.cacheKey()
 	snap, lookupErr := p.readCache(ctx, r, key)
 	if lookupErr != nil {
+		logResolution(ctx, resolutionStep{Event: "cache_lookup_failed", Host: target.host.name})
 		if local := p.openFor(r, key); local.file != nil {
-			if mayServeStale(local, target, storageUnavailable) {
+			if checkPositiveStale(ctx, local, target, storageUnavailable).reason == "" {
 				f.cached(local, "STALE")
 				return failure{}
 			}
@@ -163,6 +165,7 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, bu
 	old := snap.entry
 	if old.file != nil {
 		if p.usePositive(target, old.meta) {
+			logResolution(ctx, resolutionStep{Event: "cache_hit", Host: target.host.name, Positive: "usable"})
 			f.cached(old, "HIT")
 			return failure{}
 		}
@@ -181,7 +184,8 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, bu
 		return p.fillRedirect(ctx, f, next, budget-next.hops)
 	}
 	if result.response == nil && result.cached.file == nil {
-		if mayServeStale(old, target, result.failure) {
+		refusal := checkPositiveStale(ctx, old, target, result.failure)
+		if refusal.reason == "" {
 			f.cached(old, "STALE")
 			old.file = nil
 			return failure{}
@@ -197,7 +201,7 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, bu
 				p.invalidateLocal(key)
 			}
 		}
-		return p.withStaleMiss(r, snap.miss, result.failure)
+		return p.withStaleMiss(ctx, target.host, snap.miss, result.failure)
 	}
 	var meta record
 	var reader io.Reader
@@ -370,6 +374,7 @@ func (d *diskCache) copyToFill(ctx context.Context, f *fill, out *os.File, in io
 }
 
 func (p *proxy) serveFill(w http.ResponseWriter, req *http.Request, f *fill, object, label string) {
+	recordResolution(w, &f.resolution, label == "COALESCED")
 	buffered := needsStored(req.Header)
 	var sent int64
 	started := false
@@ -393,6 +398,7 @@ func (p *proxy) serveFill(w http.ResponseWriter, req *http.Request, f *fill, obj
 				defer cancel()
 			}
 			f, label = state.forward, "COALESCED"
+			recordResolution(w, &f.resolution, true)
 			continue
 		}
 		if state.done && state.failure.status != 0 {
