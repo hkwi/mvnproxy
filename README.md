@@ -19,14 +19,20 @@ not for the Nexus UI, API, or on-disk data format.
   the origin fetch candidate; mvnproxy does not retry via the other name.
   A redirect from another configured repository to Central enters that same
   resolver, rather than bypassing the mirror or its cache.
-- **`Retry-After` circuit breaker.** After an upstream HTTP 429, mvnproxy
-  follows a valid `Retry-After` delay or HTTP date. Otherwise, it computes
-  `resume_at` using the time from sending the request to receiving the 429
-  headers, with `default_cooldown` (30 seconds by default) as a minimum.
-  A request does not sleep through cooldown
-  or retry via an equivalent hostname or another egress proxy; an eligible
-  independent source or cached response can still serve it. Cooldown state
-  is local to each running process.
+- **`Retry-After` circuit breaker.** After an upstream HTTP 429, mvnproxy uses
+  `default_cooldown` (30 seconds by default) as a minimum. It honors a longer
+  `Retry-After` delay or HTTP date; without a valid header, it uses the
+  measured upstream wait if longer. At 100, 200, 400, and subsequent doubling
+  thresholds of blocked upstream attempts, the minimum doubles, up to one hour
+  from the first 429 in that cooldown. A longer upstream wait is never
+  shortened. An eligible independent source or cached response can still
+  serve a request, without retrying via an equivalent hostname or another
+  egress proxy. Blocked attempts are counted per upstream per proxy process;
+  an S3 cache shares the start time and resulting deadline across replicas.
+  A 429 caused by the breaker includes `X-Mvnproxy-Circuit-Breaker: open`
+  and `X-Mvnproxy-Cooldown-Rejections`, the current window's local count
+  including the blocked attempt. These headers are absent on an upstream
+  429; both kinds of 429 still include `Retry-After`.
 - **Upstream concurrency control.** Each destination has a shared limit for
   in-flight HTTP requests, including response bodies and redirect hops.
   This bounds HTTP/2 requests independently of the TCP connection limit.

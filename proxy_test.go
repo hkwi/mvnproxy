@@ -228,12 +228,25 @@ func TestRateLimitDoesNotRotateEgressOrAliases(t *testing.T) {
 	c := testConfig(t, limited, hostConfig{Proxies: []string{"direct", unexpected.URL}})
 	c.hosts["alias.invalid"] = &hostConfig{SameAs: hostOf(limited)}
 	_, base, client := launch(t, c)
-	for _, path := range []string{route + object, route + "other.jar", "/alias.invalid/" + object} {
-		res := request(t, client, "GET", base+path, nil)
+	for i, attempt := range []struct{ method, path string }{
+		{http.MethodGet, route + object},
+		{http.MethodHead, route + "other.jar"},
+		{http.MethodGet, "/alias.invalid/" + object},
+	} {
+		res := request(t, client, attempt.method, base+attempt.path, nil)
 		seconds, _ := strconv.Atoi(res.Header.Get("Retry-After"))
 		body(t, res, 429)
-		if seconds < 7 || seconds > 8 {
+		if seconds < 29 || seconds > 30 {
 			t.Fatalf("bad Retry-After %d", seconds)
+		}
+		breaker := res.Header.Get("X-Mvnproxy-Circuit-Breaker")
+		rejected := res.Header.Get("X-Mvnproxy-Cooldown-Rejections")
+		if i == 0 {
+			if breaker != "" || rejected != "" {
+				t.Fatalf("upstream 429 has breaker headers: %v", res.Header)
+			}
+		} else if breaker != "open" || rejected != strconv.Itoa(i) {
+			t.Fatalf("blocked attempt %d: expected open breaker and local count, got %v", i, res.Header)
 		}
 	}
 	if a.Load() != 1 || b.Load() != 0 {
@@ -241,7 +254,7 @@ func TestRateLimitDoesNotRotateEgressOrAliases(t *testing.T) {
 	}
 }
 
-func TestRateLimitUsesDefaultCooldownAsFallbackFloor(t *testing.T) {
+func TestRateLimitUsesDefaultCooldownAsFloor(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		retryAfter string
@@ -250,7 +263,8 @@ func TestRateLimitUsesDefaultCooldownAsFallbackFloor(t *testing.T) {
 	}{
 		{"missing", "", 0, 30 * time.Second},
 		{"invalid", "invalid", 12 * time.Second, 12 * time.Second},
-		{"below fallback floor", "10", 0, 10 * time.Second},
+		{"below floor", "10", 0, 30 * time.Second},
+		{"below configured floor", "5", 12 * time.Second, 12 * time.Second},
 		{"longer", "45", 0, 45 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -278,6 +292,38 @@ func TestRateLimitUsesDefaultCooldownAsFallbackFloor(t *testing.T) {
 				t.Fatalf("upstream called %d times during cooldown, want 1", calls.Load())
 			}
 		})
+	}
+}
+
+func TestCooldownBackoffDoesNotCountCacheHits(t *testing.T) {
+	var calls atomic.Int64
+	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/"+object {
+			fmt.Fprint(w, "cached content")
+			return
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	p, base, client := launch(t, testConfig(t, up))
+	body(t, request(t, client, "GET", base+route+object, nil), 200)
+	p.awaitWorkers(context.Background())
+	body(t, request(t, client, "HEAD", base+route+"uncached.jar", nil), 429)
+	g := p.destinations[origin(httpsHost(hostOf(up)))]
+	initial := g.deadline()
+	for range 99 {
+		body(t, request(t, client, "HEAD", base+route+"uncached.jar", nil), 429)
+	}
+	res := request(t, client, "GET", base+route+object, nil)
+	if got := body(t, res, 200); got != "cached content" || res.Header.Get("X-Cache") != "HIT" {
+		t.Fatalf("expected a cache hit during cooldown: %q, %v", got, res.Header)
+	}
+	if !g.deadline().Equal(initial) {
+		t.Fatal("cache hit extended the cooldown")
+	}
+	body(t, request(t, client, "HEAD", base+route+"uncached.jar", nil), 429)
+	if got := g.deadline(); !got.Equal(initial.Add(30*time.Second)) || calls.Load() != 2 {
+		t.Fatalf("expected a 30 second extension without upstream requests, got deadline %v, calls %d", got, calls.Load())
 	}
 }
 
@@ -464,11 +510,11 @@ func TestPartialDownloadIsNotCached(t *testing.T) {
 func TestRetryAfterForms(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
 	for header, expected := range map[string]time.Duration{
-		"5": 5 * time.Second, "0": 0, "": time.Minute, "-1": time.Minute, "n/a": time.Minute,
+		"5": time.Minute, "0": time.Minute, "": time.Minute, "-1": time.Minute, "n/a": time.Minute,
 		"90": 90 * time.Second,
 		now.Add(90 * time.Second).Format(http.TimeFormat):  90 * time.Second,
-		now.Add(25 * time.Second).Format(http.TimeFormat):  25 * time.Second,
-		now.Add(-25 * time.Second).Format(http.TimeFormat): 0,
+		now.Add(25 * time.Second).Format(http.TimeFormat):  time.Minute,
+		now.Add(-25 * time.Second).Format(http.TimeFormat): time.Minute,
 	} {
 		if got := retryDeadline(header, now, 36*time.Millisecond, time.Minute).Sub(now); got != expected {
 			t.Errorf("%q: got %v, want %v", header, got, expected)

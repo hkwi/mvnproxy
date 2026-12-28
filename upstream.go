@@ -45,7 +45,7 @@ type originResolver struct {
 
 type sourceState struct {
 	id       string
-	cooldown *cooldown
+	cooldown *sourceCooldown
 }
 
 type sourceEndpoint struct {
@@ -88,7 +88,7 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 		normalCache: normal, eagerCache: options.EagerCache.compile(), staleIfError: ttl(options.StaleIfError, 24*time.Hour),
 		allowed: make(map[string]bool), redirects: make(map[string]bool),
 	}
-	u.authority = sourceState{id: identity.authorityID, cooldown: &cooldown{}}
+	u.authority = sourceState{id: identity.authorityID, cooldown: &sourceCooldown{}}
 	seen := make(map[string]bool)
 	for _, mirror := range options.Mirrors {
 		if !validHostKey(mirror) || seen[mirror] || roots[mirror] == host {
@@ -98,7 +98,7 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 		base := httpsHost(mirror)
 		u.allowed[origin(base)] = true
 		u.mirrors = append(u.mirrors, sourceEndpoint{
-			name: mirror, sourceState: sourceState{id: digest(base.String()), cooldown: &cooldown{}},
+			name: mirror, sourceState: sourceState{id: digest(base.String()), cooldown: &sourceCooldown{}},
 		})
 	}
 	for _, raw := range options.RedirectOrigins {
@@ -196,59 +196,28 @@ type gate struct {
 	cooldown
 }
 
-type cooldown struct {
-	mu    sync.Mutex
-	until time.Time
-}
-
 func newGate(size int) *gate { return &gate{slots: make(chan struct{}, size)} }
 
-func (c *cooldown) deadline() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.until
-}
-
-func (c *cooldown) pause(until time.Time) (opened bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if until.After(c.until) {
-		now := time.Now()
-		opened = !c.until.After(now) && until.After(now)
-		c.until = until
-	}
-	return opened
-}
-
 type failure struct {
-	status int
-	until  time.Time
-	stale  bool
+	status             int
+	until              time.Time
+	stale              bool
+	cooldownRejections uint64
 }
 
-func (g *gate) acquire(ctx context.Context, maxWait time.Duration) (func(), failure) {
-	if until := g.deadline(); until.After(time.Now()) {
-		return nil, failure{status: http.StatusTooManyRequests, until: until}
-	}
+func (g *gate) acquire(ctx context.Context, maxWait time.Duration) func() {
 	ctx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 	select {
 	case g.slots <- struct{}{}:
 		release := func() { <-g.slots }
-		if until := g.deadline(); until.After(time.Now()) {
-			release()
-			return nil, failure{status: http.StatusTooManyRequests, until: until}
-		}
 		if ctx.Err() != nil {
 			release()
-			return nil, failure{status: http.StatusServiceUnavailable}
+			return nil
 		}
-		return release, failure{}
+		return release
 	case <-ctx.Done():
-		if until := g.deadline(); until.After(time.Now()) {
-			return nil, failure{status: http.StatusTooManyRequests, until: until}
-		}
-		return nil, failure{status: http.StatusServiceUnavailable}
+		return nil
 	}
 }
 
@@ -264,10 +233,10 @@ func retryDeadline(s string, now time.Time, upstreamWait, defaultCooldown time.D
 			if err != nil || seconds > uint64((1<<63-1)/time.Second) {
 				return now.Add(time.Duration(1<<63 - 1))
 			}
-			return now.Add(time.Duration(seconds) * time.Second)
+			return now.Add(max(time.Duration(seconds)*time.Second, defaultCooldown))
 		}
 		if date, err := http.ParseTime(s); err == nil {
-			return maxDeadline(now, date)
+			return maxDeadline(now.Add(defaultCooldown), date)
 		}
 	}
 	return now.Add(max(upstreamWait, defaultCooldown))
@@ -376,40 +345,70 @@ func (s *upstreamClient) endpoint(ctx context.Context, object originObject, sour
 	return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 }
 
-func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver, source *cooldown, target *url.URL, method, key string, old *record) (*http.Response, failure) {
-	if until := source.deadline(); until.After(time.Now()) {
-		return nil, failure{status: http.StatusTooManyRequests, until: until}
+func (s *upstreamClient) cooldownScope(dest string) string {
+	if host := s.hostNames[dest]; host.resolver != nil {
+		return digest(host.resolver.authority.id)
 	}
+	return digest(dest)
+}
+
+func (s *upstreamClient) storeCooldown(ctx context.Context, dest string, window cooldownWindow) {
+	if s.shared == nil {
+		return
+	}
+	if err := s.shared.extendCooldown(ctx, s.cooldownScope(dest), window); err != nil {
+		s.metrics.s3Failures.Add(1)
+		s.log.Warn("shared upstream cooldown update failed", "origin", dest, "error", err)
+	}
+}
+
+func (s *upstreamClient) rejectCooldown(ctx context.Context, source *sourceCooldown, dest string) failure {
+	now := time.Now()
+	if blockedBy := source.blockedBy(now); blockedBy != "" {
+		dest = blockedBy
+	}
+	window, rejected, extended := s.destinations[dest].reject(now, s.defaultCooldown)
+	if rejected == 0 {
+		return failure{}
+	}
+	until := window.deadline()
+	source.block(dest, until)
+	if extended {
+		s.log.Info("upstream circuit breaker extended", "origin", dest, "backoff_seconds", window.Backoff.Seconds(), "resume_at", until)
+		s.storeCooldown(ctx, dest, window)
+	}
+	return failure{status: http.StatusTooManyRequests, until: until, cooldownRejections: rejected}
+}
+
+func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver, source *sourceCooldown, target *url.URL, method, key string, old *record) (*http.Response, failure) {
 	dest := origin(target)
-	g := s.destinations[dest]
-	var scope string
-	if s.shared != nil {
-		identity := dest
-		if host := s.hostNames[dest]; host.resolver != nil {
-			identity = host.resolver.authority.id
-		}
-		scope = digest(identity)
-		if !g.deadline().After(time.Now()) {
-			until, err := s.shared.cooldownUntil(ctx, scope)
-			if err != nil {
-				s.metrics.s3Failures.Add(1)
-				s.log.Warn("shared upstream cooldown lookup failed", "origin", dest, "error", err)
-				return nil, storageUnavailable
-			}
-			g.pause(until)
-		}
-	}
-	release, fail := g.acquire(ctx, s.queueTimeout)
-	if release == nil {
-		if fail.status == http.StatusTooManyRequests {
-			source.pause(fail.until)
-		}
+	if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
 		return nil, fail
 	}
+	g := s.destinations[dest]
+	if s.shared != nil {
+		window, err := s.shared.loadCooldown(ctx, s.cooldownScope(dest))
+		if err != nil {
+			s.metrics.s3Failures.Add(1)
+			s.log.Warn("shared upstream cooldown lookup failed", "origin", dest, "error", err)
+			return nil, storageUnavailable
+		}
+		g.pause(time.Now(), window)
+		if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+			return nil, fail
+		}
+	}
+	release := g.acquire(ctx, s.queueTimeout)
+	if release == nil {
+		if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+			return nil, fail
+		}
+		return nil, failure{status: http.StatusServiceUnavailable}
+	}
 	for i, transport := range egress.transports {
-		if until := maxDeadline(source.deadline(), g.deadline()); until.After(time.Now()) {
+		if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
 			release()
-			return nil, failure{status: http.StatusTooManyRequests, until: until}
+			return nil, fail
 		}
 		if ctx.Err() != nil {
 			break
@@ -452,23 +451,19 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 				upstreamWait = now.Sub(*start)
 			}
 			until := retryDeadline(resp.Header.Get("Retry-After"), now, upstreamWait, s.defaultCooldown)
-			opened := g.pause(until)
-			source.pause(until)
+			window, opened := g.pause(now, cooldownWindow{OpenedAt: now, MinUntil: until})
+			until = window.deadline()
+			source.block(dest, until)
 			s.metrics.rateLimited.Add(1)
 			msg := "upstream rate limited"
 			if opened {
 				msg = "upstream circuit breaker opened"
 			}
 			s.log.Warn(msg, "upstream", u.stats.name, "origin", dest, "status", resp.StatusCode,
-				"circuit_breaker_opened", opened, "upstream_wait_ms", upstreamWait.Milliseconds(), "resume_at", g.deadline())
+				"circuit_breaker_opened", opened, "upstream_wait_ms", upstreamWait.Milliseconds(), "resume_at", until)
 			resp.Body.Close()
 			release()
-			if s.shared != nil && until.After(now) {
-				if err := s.shared.extendCooldown(ctx, scope, until); err != nil {
-					s.metrics.s3Failures.Add(1)
-					s.log.Warn("shared upstream cooldown update failed", "origin", dest, "error", err)
-				}
-			}
+			s.storeCooldown(ctx, dest, window)
 			return nil, failure{status: http.StatusTooManyRequests, until: until}
 		}
 		resp.Body = &inheritedBody{ReadCloser: resp.Body, release: release}

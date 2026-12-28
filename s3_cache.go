@@ -118,10 +118,11 @@ func newS3Cache(ctx context.Context, c serverConfig, m *metrics, log *slog.Logge
 }
 
 type s3Record struct {
-	Generation string     `json:"generation"`
-	Positive   *record    `json:"positive,omitempty"`
-	Negative   *absence   `json:"negative,omitempty"`
-	Cooldown   *time.Time `json:"cooldown,omitempty"`
+	Generation     string          `json:"generation"`
+	Positive       *record         `json:"positive,omitempty"`
+	Negative       *absence        `json:"negative,omitempty"`
+	Cooldown       *time.Time      `json:"cooldown,omitempty"`
+	CooldownWindow *cooldownWindow `json:"cooldown_window,omitempty"`
 }
 
 type cacheSnapshot struct {
@@ -241,6 +242,8 @@ func (s *s3Cache) load(ctx context.Context, key string) (s3Record, s3Range, erro
 	if err := json.Unmarshal(bytes.TrimRight(b[:], "\x00"), &rec); err != nil || rec.Generation == "" ||
 		(rec.Positive != nil && rec.Negative != nil) ||
 		(rec.Cooldown != nil && (rec.Positive != nil || rec.Negative != nil)) ||
+		(rec.CooldownWindow != nil && (rec.Cooldown == nil || !rec.Cooldown.Equal(rec.CooldownWindow.deadline()) ||
+			rec.CooldownWindow.Backoff < 0 || rec.CooldownWindow.Backoff > maxCooldownBackoff)) ||
 		(rec.Positive == nil && got.total != headerSize) ||
 		(rec.Positive != nil && (rec.Positive.Length != got.total-headerSize || rec.Positive.StoredAt.IsZero())) {
 		return s3Record{}, s3Range{}, errors.New("invalid shared cache record")
@@ -372,15 +375,22 @@ func (s *s3Cache) putKey(ctx context.Context, key, expected string, rec s3Record
 	}
 }
 
-func (s *s3Cache) cooldownUntil(ctx context.Context, scope string) (time.Time, error) {
-	rec, _, err := s.load(ctx, s.prefix+"cooldowns/"+scope)
-	if rec.Cooldown == nil {
-		return time.Time{}, err
+func (r s3Record) cooldownState() cooldownWindow {
+	if r.CooldownWindow != nil {
+		return *r.CooldownWindow
 	}
-	return *rec.Cooldown, err
+	if r.Cooldown != nil {
+		return cooldownWindow{MinUntil: *r.Cooldown}
+	}
+	return cooldownWindow{}
 }
 
-func (s *s3Cache) extendCooldown(ctx context.Context, scope string, until time.Time) error {
+func (s *s3Cache) loadCooldown(ctx context.Context, scope string) (cooldownWindow, error) {
+	rec, _, err := s.load(ctx, s.prefix+"cooldowns/"+scope)
+	return rec.cooldownState(), err
+}
+
+func (s *s3Cache) extendCooldown(ctx context.Context, scope string, window cooldownWindow) error {
 	ctx, cancel := context.WithTimeout(ctx, s.writeTimeout)
 	defer cancel()
 	key := s.prefix + "cooldowns/" + scope
@@ -389,10 +399,14 @@ func (s *s3Cache) extendCooldown(ctx context.Context, scope string, until time.T
 		if err != nil {
 			return err
 		}
-		if !until.After(time.Now()) || (rec.Cooldown != nil && !until.After(*rec.Cooldown)) {
+		now := time.Now()
+		existing := rec.cooldownState()
+		merged := existing.merge(now, window)
+		if !merged.deadline().After(now) || merged == existing {
 			return nil
 		}
-		ok, err := s.putKey(ctx, key, version.etag, s3Record{Cooldown: &until}, nil)
+		until := merged.deadline()
+		ok, err := s.putKey(ctx, key, version.etag, s3Record{Cooldown: &until, CooldownWindow: &merged}, nil)
 		if err != nil || ok {
 			return err
 		}

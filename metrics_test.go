@@ -263,8 +263,11 @@ func TestResponseMetricsAndCircuitBreakerLog(t *testing.T) {
 func TestCooldownReportsOnlyOpeningTransition(t *testing.T) {
 	var c cooldown
 	now := time.Now()
-	if c.pause(now) || !c.pause(now.Add(time.Minute)) || c.pause(now.Add(2*time.Minute)) {
-		t.Fatal("expected only the start of a non-zero cooldown to count as opening")
+	for i, after := range []time.Duration{0, time.Minute, 2 * time.Minute} {
+		_, opened := c.pause(now, cooldownWindow{OpenedAt: now, MinUntil: now.Add(after)})
+		if opened != (i == 1) {
+			t.Fatal("expected only the start of a non-zero cooldown to count as opening")
+		}
 	}
 }
 
