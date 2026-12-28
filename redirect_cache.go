@@ -24,9 +24,14 @@ func redirectRecordFor(resp *http.Response, next *url.URL, source, endpoint stri
 	if !ok {
 		return record{}
 	}
+	control := strings.Join(resp.Header.Values("Cache-Control"), ",")
+	directives, valid := redirectDirectives(control)
+	staleAllowed := valid && len(directives["no-cache"]) == 0 && len(directives["must-revalidate"]) == 0 &&
+		len(directives["proxy-revalidate"]) == 0 && len(directives["s-maxage"]) == 0
 	return record{
 		StoredAt: now, Source: source, Endpoint: endpoint, ComponentID: noCachedComponent,
-		RedirectURL: location.String(), RedirectCode: resp.StatusCode, RedirectTTL: ttl,
+		CacheControl: smallHeader(control), RedirectURL: location.String(), RedirectCode: resp.StatusCode,
+		RedirectTTL: ttl, RedirectStaleAllowed: staleAllowed,
 	}
 }
 
@@ -131,6 +136,7 @@ func (p *proxy) resolveRedirectCache(ctx context.Context, object originObject, s
 	key := digest("redirect\x00" + object.cacheKey() + "\x00" + from.String())
 	snap, err := p.readCache(ctx, r, key)
 	if err != nil {
+		logResolution(ctx, resolutionStep{Event: "redirect_cache_lookup", Origin: origin(&from), Outcome: "lookup_failed"})
 		return p.endpoint(ctx, object, source, method, old, budget, false)
 	}
 	entry := snap.entry
@@ -138,22 +144,30 @@ func (p *proxy) resolveRedirectCache(ctx context.Context, object originObject, s
 		defer entry.file.Close()
 	}
 	cached := entry.file != nil && entry.meta.RedirectURL != "" && entry.meta.Endpoint == source.id
+	var route *redirectedObject
 	if cached {
 		m := object.mavenPath()
 		eager := m.mutable() && p.eagerChecks.matches(m)
 		life := min(entry.meta.RedirectTTL, r.lifetime(m, eager))
-		if time.Since(entry.meta.StoredAt) < life && life > 0 {
-			if next, err := url.Parse(entry.meta.RedirectURL); err == nil && validRedirect(&from, next) {
-				if route, _ := p.routedRedirect(object, &from, next); route != nil && route.exactURL == nil {
-					route.hops = 1
-					if file, ok := entry.file.(*localCacheFile); ok {
-						file.markUsed()
-					}
-					p.metrics.redirectCacheHits.Add(1)
-					return upstreamResult{redirect: route}
-				}
+		if next, err := url.Parse(entry.meta.RedirectURL); err == nil && validRedirect(&from, next) {
+			route, _ = p.routedRedirect(object, &from, next)
+			if route != nil && route.exactURL != nil {
+				route = nil
 			}
 		}
+		if route != nil && time.Since(entry.meta.StoredAt) < life && life > 0 {
+			return p.useRedirectCache(ctx, &from, entry, route, "fresh")
+		}
+		reason := "expired"
+		if route == nil {
+			reason = "invalid_route"
+		}
+		revalidateMethod := method
+		if method == http.MethodGet {
+			revalidateMethod = http.MethodHead
+		}
+		logResolution(ctx, resolutionStep{Event: "redirect_cache_revalidate", Method: revalidateMethod,
+			Origin: origin(&from), Status: entry.meta.RedirectCode, Reason: reason, CacheAge: cacheAgeSeconds(entry.meta.StoredAt)})
 		if method == http.MethodGet {
 			probe := p.endpoint(ctx, object, source, http.MethodHead, nil, budget, true)
 			if probe.response != nil {
@@ -170,14 +184,19 @@ func (p *proxy) resolveRedirectCache(ctx context.Context, object originObject, s
 				return probe
 			}
 			if probe.failure.status == http.StatusTooManyRequests {
-				return probe
+				return p.redirectOnRateLimit(ctx, object, &from, entry, route, probe)
 			}
 			if ctx.Err() != nil {
 				return upstreamResult{failure: failure{status: http.StatusGatewayTimeout}}
 			}
 		}
+	} else {
+		logResolution(ctx, resolutionStep{Event: "redirect_cache_lookup", Origin: origin(&from), Outcome: "no_cached_route"})
 	}
 	result := p.endpoint(ctx, object, source, method, old, budget, false)
+	if cached && result.failure.status == http.StatusTooManyRequests {
+		return p.redirectOnRateLimit(ctx, object, &from, entry, route, result)
+	}
 	if result.redirect != nil && (method == http.MethodGet || cached) &&
 		(cached || result.redirectRecord.RedirectURL != "") {
 		p.updateRedirectCache(key, snap.etag, result.redirectRecord)
@@ -186,6 +205,44 @@ func (p *proxy) resolveRedirectCache(ctx context.Context, object originObject, s
 		case http.StatusOK, http.StatusNotFound, http.StatusGone:
 			p.updateRedirectCache(key, snap.etag, record{})
 		}
+	}
+	return result
+}
+
+func (p *proxy) useRedirectCache(ctx context.Context, from *url.URL, entry diskEntry, route *redirectedObject, freshness string) upstreamResult {
+	route.hops = 1
+	if file, ok := entry.file.(*localCacheFile); ok {
+		file.markUsed()
+	}
+	p.metrics.redirectCacheHits.Add(1)
+	logResolution(ctx, resolutionStep{Event: "redirect_cache_used", Origin: origin(from), Host: route.host.name,
+		Status: entry.meta.RedirectCode, Route: "origin", Outcome: freshness, CacheAge: cacheAgeSeconds(entry.meta.StoredAt)})
+	return upstreamResult{redirect: route}
+}
+
+func (p *proxy) redirectOnRateLimit(ctx context.Context, object originObject, from *url.URL, entry diskEntry, route *redirectedObject, result upstreamResult) upstreamResult {
+	r := object.host.resolver
+	var reason string
+	switch {
+	case route == nil:
+		reason = "invalid_route"
+	case r.staleIfRateLimited == nil:
+		reason = "stale_if_rate_limited_not_configured"
+	case !entry.meta.RedirectStaleAllowed:
+		reason = "redirect_stale_not_permitted"
+	default:
+		life := min(entry.meta.RedirectTTL, r.lifetime(object.mavenPath(), false))
+		reason = r.staleRefusalUntil(entry.meta.StoredAt.Add(life), result.failure)
+	}
+	outcome := "refused"
+	if reason == "" {
+		outcome = "used"
+	}
+	logResolution(ctx, resolutionStep{Event: "stale_decision", Origin: origin(from), CacheKind: "redirect",
+		Status: entry.meta.RedirectCode, CauseStatus: result.failure.status, Outcome: outcome, Reason: reason,
+		Policy: "stale_if_rate_limited", CacheControl: entry.meta.CacheControl, CacheAge: cacheAgeSeconds(entry.meta.StoredAt)})
+	if reason == "" {
+		return p.useRedirectCache(ctx, from, entry, route, "stale")
 	}
 	return result
 }

@@ -22,15 +22,16 @@ import (
 )
 
 type originResolver struct {
-	cacheKey     string
-	sourceID     string
-	egressScope  string
-	metricName   string
-	mavenPaths   []string
-	normalCache  normalCachePolicy
-	eagerCache   eagerCachePolicy
-	staleIfError time.Duration
-	immutable    bool
+	cacheKey           string
+	sourceID           string
+	egressScope        string
+	metricName         string
+	mavenPaths         []string
+	normalCache        normalCachePolicy
+	eagerCache         eagerCachePolicy
+	staleIfError       time.Duration
+	staleIfRateLimited *duration
+	immutable          bool
 
 	authority  sourceState
 	mirrors    []sourceEndpoint
@@ -86,7 +87,8 @@ func buildOrigin(c serverConfig, host string, options hostConfig, roots map[stri
 		cacheKey: identity.cacheKey, sourceID: identity.sourceID,
 		mavenPaths: paths, immutable: options.ImmutableReleases,
 		normalCache: normal, eagerCache: options.EagerCache.compile(), staleIfError: ttl(options.StaleIfError, 24*time.Hour),
-		allowed: make(map[string]bool), redirects: make(map[string]bool),
+		staleIfRateLimited: options.StaleIfRateLimited,
+		allowed:            make(map[string]bool), redirects: make(map[string]bool),
 	}
 	u.authority = sourceState{id: identity.authorityID, cooldown: &sourceCooldown{}}
 	seen := make(map[string]bool)
@@ -294,7 +296,17 @@ func (s *upstreamClient) endpoint(ctx context.Context, object originObject, sour
 		case 301, 302, 303, 307, 308:
 			next, err := resp.Location()
 			resp.Body.Close()
-			if err != nil || hops == budget || !validRedirect(&target, next) {
+			reason := ""
+			switch {
+			case err != nil:
+				reason = "invalid_location"
+			case hops == budget:
+				reason = "redirect_limit"
+			case !validRedirect(&target, next):
+				reason = "invalid_target"
+			}
+			if reason != "" {
+				logResolution(ctx, resolutionStep{Event: "redirect_refused", Origin: dest, Status: resp.StatusCode, Reason: reason})
 				s.log.Warn("redirect refused", "upstream", u.metricName, "origin", dest, "status", resp.StatusCode, "hops", hops+1)
 				return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 			}
@@ -302,9 +314,11 @@ func (s *upstreamClient) endpoint(ctx context.Context, object originObject, sour
 			fields := []any{"upstream", u.metricName, "from_origin", dest, "origin", to, "status", resp.StatusCode, "hops", hops + 1}
 			if route, matched := s.routedRedirect(object, &target, next); matched {
 				if route == nil {
+					logResolution(ctx, resolutionStep{Event: "redirect_refused", Origin: dest, ToOrigin: to, Status: resp.StatusCode, Reason: "resolver_policy"})
 					s.log.Warn("redirect URL refused by origin resolver", fields...)
 					return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 				}
+				logResolution(ctx, resolutionStep{Event: "redirect", Origin: dest, ToOrigin: to, Status: resp.StatusCode, Route: "origin"})
 				if dest != to {
 					s.log.Info("upstream redirect accepted", append(fields, "route", "origin")...)
 				}
@@ -318,15 +332,19 @@ func (s *upstreamClient) endpoint(ctx context.Context, object originObject, sour
 				return result
 			}
 			if !u.allowed[to] {
+				logResolution(ctx, resolutionStep{Event: "redirect_refused", Origin: dest, ToOrigin: to, Status: resp.StatusCode, Reason: "origin_not_allowed"})
 				s.log.Warn("redirect origin is not allowed", fields...)
 				return upstreamResult{failure: failure{status: http.StatusBadGateway}}
 			}
 			if probe {
+				logResolution(ctx, resolutionStep{Event: "redirect", Origin: dest, ToOrigin: to,
+					Status: resp.StatusCode, Route: "direct", Outcome: "not_followed", Reason: "head_probe"})
 				return upstreamResult{}
 			}
 			if dest != to {
 				s.log.Info("upstream redirect accepted", append(fields, "route", "direct")...)
 			}
+			logResolution(ctx, resolutionStep{Event: "redirect", Origin: dest, ToOrigin: to, Status: resp.StatusCode, Route: "direct"})
 			next.Fragment, next.RawFragment = "", ""
 			target = *next
 			s.metrics.redirects.Add(1)
@@ -359,8 +377,9 @@ func (s *upstreamClient) storeCooldown(ctx context.Context, dest string, window 
 	}
 }
 
-func (s *upstreamClient) rejectCooldown(ctx context.Context, source *sourceCooldown, dest string) failure {
+func (s *upstreamClient) rejectCooldown(ctx context.Context, source *sourceCooldown, dest, method string) failure {
 	now := time.Now()
+	requested := dest
 	if blockedBy := source.blockedBy(now); blockedBy != "" {
 		dest = blockedBy
 	}
@@ -374,12 +393,13 @@ func (s *upstreamClient) rejectCooldown(ctx context.Context, source *sourceCoold
 		s.log.Info("upstream circuit breaker extended", "origin", dest, "backoff_seconds", window.Backoff.Seconds(), "resume_at", until)
 		s.storeCooldown(ctx, dest, window)
 	}
+	logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Method: method, Origin: requested, BlockedBy: dest, Reason: "cooldown", Rejections: rejected})
 	return failure{status: http.StatusTooManyRequests, until: until, cooldownRejections: rejected}
 }
 
 func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver, source *sourceCooldown, target *url.URL, method, key string, old *record) (*http.Response, failure) {
 	dest := origin(target)
-	if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+	if fail := s.rejectCooldown(ctx, source, dest, method); fail.status != 0 {
 		return nil, fail
 	}
 	g := s.destinations[dest]
@@ -391,23 +411,29 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 			return nil, storageUnavailable
 		}
 		g.pause(time.Now(), window)
-		if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+		if fail := s.rejectCooldown(ctx, source, dest, method); fail.status != 0 {
 			return nil, fail
 		}
 	}
 	release := g.acquire(ctx, s.queueTimeout)
 	if release == nil {
-		if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+		if fail := s.rejectCooldown(ctx, source, dest, method); fail.status != 0 {
 			return nil, fail
 		}
+		reason := "queue_timeout"
+		if ctx.Err() != nil {
+			reason = "context_done"
+		}
+		logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Method: method, Origin: dest, Reason: reason})
 		return nil, failure{status: http.StatusServiceUnavailable}
 	}
 	for i, transport := range egress.transports {
-		if fail := s.rejectCooldown(ctx, source, dest); fail.status != 0 {
+		if fail := s.rejectCooldown(ctx, source, dest, method); fail.status != 0 {
 			release()
 			return nil, fail
 		}
 		if ctx.Err() != nil {
+			logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Method: method, Origin: dest, Reason: "context_done"})
 			break
 		}
 		var sent atomic.Pointer[time.Time]
@@ -421,6 +447,7 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 		})
 		req, err := http.NewRequestWithContext(requestCtx, method, target.String(), nil)
 		if err != nil {
+			logResolution(ctx, resolutionStep{Event: "upstream_not_sent", Method: method, Origin: dest, Reason: "invalid_request"})
 			break
 		}
 		req.Header.Set("User-Agent", "maven-cache-proxy/1")
@@ -436,11 +463,18 @@ func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver,
 		s.metrics.upstreamRequests.Add(1)
 		resp, err := transport.RoundTrip(req)
 		if err != nil {
+			writeCompleted := sent.Load() != nil
+			reason := "transport_error"
+			if isTimeout(err) {
+				reason = "transport_timeout"
+			}
+			logResolution(ctx, resolutionStep{Event: "upstream_transport_error", Method: method, Origin: dest, Reason: reason, WriteCompleted: &writeCompleted})
 			s.log.Warn("upstream transport failed", "upstream", u.metricName, "origin", dest,
 				"egress_index", i, "error_type", fmt.Sprintf("%T", err), "timeout", isTimeout(err))
 			continue
 		}
 		u.stats.responses[dest].add(resp.StatusCode)
+		logResolution(ctx, resolutionStep{Event: "upstream_response", Method: method, Origin: dest, Status: resp.StatusCode})
 		if resp.StatusCode == http.StatusTooManyRequests {
 			now := time.Now()
 			var upstreamWait time.Duration

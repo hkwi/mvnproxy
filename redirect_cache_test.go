@@ -1,14 +1,97 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestRedirectCacheRateLimitedStaleWindow(t *testing.T) {
+	for _, tc := range []struct {
+		control string
+		stale   bool
+	}{
+		{control: "max-age=0", stale: true},
+		{control: "max-age=0, must-revalidate"},
+		{control: "max-age=600, no-cache"},
+		{control: "s-maxage=0"},
+	} {
+		t.Run(tc.control, func(t *testing.T) {
+			var heads, gets, downloads atomic.Int64
+			dest := remote(t, func(w http.ResponseWriter, r *http.Request) {
+				downloads.Add(1)
+				fmt.Fprint(w, "artifact")
+			})
+			src := remote(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					heads.Add(1)
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				gets.Add(1)
+				w.Header().Set("Cache-Control", tc.control)
+				http.Redirect(w, r, dest+"/"+object, http.StatusSeeOther)
+			})
+			disabled, enabled := duration(0), duration(72*time.Hour)
+			c := testConfig(t, src, hostConfig{
+				RedirectOrigins: []string{dest}, StaleIfError: &disabled, StaleIfRateLimited: &enabled,
+			})
+			p, base, client := launch(t, c)
+			body(t, request(t, client, http.MethodGet, base+route+object, nil), http.StatusOK)
+			var logs bytes.Buffer
+			h := withAccessLog(p, slog.New(slog.NewJSONHandler(&logs, nil)))
+			for i, method := range []string{http.MethodGet, http.MethodHead} {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest(method, route+object, nil))
+				want := http.StatusTooManyRequests
+				if tc.stale {
+					want = http.StatusOK
+				}
+				if w.Code != want {
+					t.Fatalf("%s: status %d, want %d", method, w.Code, want)
+				}
+				var event struct {
+					Resolution []resolutionStep `json:"resolution"`
+				}
+				if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+					t.Fatal(err)
+				}
+				logs.Reset()
+				probed, blocked, decision, routeUsed := false, false, false, false
+				for _, step := range event.Resolution {
+					switch step.Event {
+					case "upstream_response":
+						probed = step.Method == http.MethodHead && step.Origin == src && step.Status == http.StatusTooManyRequests
+					case "upstream_not_sent":
+						blocked = step.Method == http.MethodHead && step.Origin == src && step.Reason == "cooldown"
+					case "stale_decision":
+						if step.CacheKind == "redirect" {
+							decision = step.Status == http.StatusSeeOther && step.CauseStatus == http.StatusTooManyRequests &&
+								step.CacheControl == tc.control && (step.Outcome == "used") == tc.stale
+						}
+					case "redirect_cache_used":
+						routeUsed = step.Outcome == "stale" && step.Host == hostOf(dest)
+					}
+				}
+				if probed != (i == 0) || blocked != (i != 0) || !decision || routeUsed != tc.stale {
+					t.Fatalf("%s: unexpected resolution: %+v", method, event.Resolution)
+				}
+			}
+			if gets.Load() != 1 || heads.Load() != 1 || downloads.Load() != 1 {
+				t.Fatalf("GET=%d HEAD=%d downloads=%d", gets.Load(), heads.Load(), downloads.Load())
+			}
+		})
+	}
+}
 
 func TestRedirectCacheSharesStorageAndReusesDestination(t *testing.T) {
 	for _, shared := range []bool{false, true} {

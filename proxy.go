@@ -229,7 +229,11 @@ func (p *proxy) serveOrigin(w http.ResponseWriter, req *http.Request, target ori
 	}
 	snap, err := p.readCache(req.Context(), r, target.cacheKey())
 	if err != nil {
-		p.serveStorageFailure(w, req, target)
+		trace := &resolutionLog{}
+		recordResolution(w, trace, false)
+		ctx := withResolutionLog(req.Context(), trace)
+		logResolution(ctx, resolutionStep{Event: "cache_lookup_failed", Host: target.host.name})
+		p.serveStorageFailure(ctx, w, req, target)
 		return
 	}
 	if entry := snap.entry; entry.file != nil {
@@ -267,6 +271,9 @@ func writeFailure(w http.ResponseWriter, fail failure) {
 		setStaleHeaders(w.Header())
 	}
 	if fail.status == http.StatusTooManyRequests {
+		if out, ok := w.(*accessResponse); ok {
+			out.rateLimit = fail
+		}
 		left := time.Until(fail.until)
 		sec := max(int64(0), int64(left/time.Second))
 		if left > 0 && left%time.Second != 0 {
@@ -328,10 +335,10 @@ func (p *proxy) readCache(ctx context.Context, r *originResolver, key string) (c
 	return snap, nil
 }
 
-func (p *proxy) serveStorageFailure(w http.ResponseWriter, req *http.Request, target originObject) {
+func (p *proxy) serveStorageFailure(ctx context.Context, w http.ResponseWriter, req *http.Request, target originObject) {
 	if old := p.openFor(target.host.resolver, target.cacheKey()); old.file != nil {
 		defer old.file.Close()
-		if mayServeStale(old, target, storageUnavailable) {
+		if checkPositiveStale(ctx, old, target, storageUnavailable).reason == "" {
 			serveEntry(w, req, target.path, old, "STALE")
 			return
 		}
@@ -356,21 +363,76 @@ func (r *originResolver) freshPositive(m mavenPath, cached record, eager bool) b
 	return isFresh(cached, r.lifetime(m, eager))
 }
 
-func mayServeStale(entry diskEntry, target originObject, fail failure) bool {
-	r := target.host.resolver
-	if entry.file == nil || hasDirective(entry.meta.CacheControl, "no-cache", "must-revalidate", "proxy-revalidate") {
-		return false
-	}
-	return r.mayServeStaleUntil(entry.meta.StoredAt.Add(r.lifetime(target.mavenPath(), false)), fail)
+type staleRefusal struct {
+	reason       string
+	cacheControl string
 }
 
-func (r *originResolver) mayServeStaleUntil(until time.Time, fail failure) bool {
-	return (fail.status == http.StatusTooManyRequests || fail.status >= 500) &&
-		!until.IsZero() && r.staleIfError > 0 && time.Since(until) <= r.staleIfError
+func checkPositiveStale(ctx context.Context, entry diskEntry, target originObject, fail failure) staleRefusal {
+	refusal := staleRefusalFor(entry, target, fail)
+	target.host.logStaleDecision(ctx, "positive", http.StatusOK, entry.meta.StoredAt, fail, refusal)
+	return refusal
+}
+
+func staleRefusalFor(entry diskEntry, target originObject, fail failure) staleRefusal {
+	if entry.file == nil {
+		return staleRefusal{reason: "no_cached_entry"}
+	}
+	control := entry.meta.CacheControl
+	if hasDirective(control, "no-cache", "must-revalidate", "proxy-revalidate") {
+		return staleRefusal{reason: "cache_control_requires_revalidation", cacheControl: control}
+	}
+	r := target.host.resolver
+	until := entry.meta.StoredAt.Add(r.lifetime(target.mavenPath(), false))
+	return staleRefusal{reason: r.staleRefusalUntil(until, fail), cacheControl: control}
+}
+
+func (r *originResolver) staleRefusalUntil(until time.Time, fail failure) string {
+	window, policy := r.staleWindow(fail)
+	switch {
+	case !staleFailure(fail):
+		return "failure_not_eligible"
+	case window <= 0:
+		return policy + "_disabled"
+	case until.IsZero() || time.Since(until) > window:
+		return "stale_window_expired"
+	default:
+		return ""
+	}
+}
+
+func staleFailure(fail failure) bool {
+	return fail.status == http.StatusTooManyRequests || fail.status >= 500
+}
+
+func (r *originResolver) staleWindow(fail failure) (time.Duration, string) {
+	if fail.status == http.StatusTooManyRequests && r.staleIfRateLimited != nil {
+		return time.Duration(*r.staleIfRateLimited), "stale_if_rate_limited"
+	}
+	return r.staleIfError, "stale_if_error"
+}
+
+func (h originHost) logStaleDecision(ctx context.Context, kind string, status int, storedAt time.Time, fail failure, refusal staleRefusal) {
+	if !staleFailure(fail) {
+		return
+	}
+	outcome := "used"
+	if refusal.reason != "" {
+		outcome = "refused"
+	}
+	if storedAt.IsZero() {
+		status = 0
+	}
+	_, policy := h.resolver.staleWindow(fail)
+	logResolution(ctx, resolutionStep{Event: "stale_decision", Host: h.name, CacheKind: kind,
+		Status: status, CauseStatus: fail.status, Outcome: outcome, Reason: refusal.reason, Policy: policy,
+		CacheControl: refusal.cacheControl, CacheAge: cacheAgeSeconds(storedAt)})
 }
 
 func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, target originObject) {
-	ctx, cancel := context.WithTimeout(req.Context(), time.Duration(p.FetchTimeout))
+	trace := &resolutionLog{}
+	recordResolution(w, trace, false)
+	ctx, cancel := context.WithTimeout(withResolutionLog(req.Context(), trace), time.Duration(p.FetchTimeout))
 	defer cancel()
 	budget := p.MaxRedirects
 	visited := make(map[string]bool)
@@ -383,7 +445,8 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, target origi
 		visited[key] = true
 		snap, err := p.readCache(ctx, r, key)
 		if err != nil {
-			p.serveStorageFailure(w, req, target)
+			logResolution(ctx, resolutionStep{Event: "cache_lookup_failed", Host: target.host.name})
+			p.serveStorageFailure(ctx, w, req, target)
 			return
 		}
 		old := snap.entry
@@ -392,13 +455,15 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, target origi
 			oldMeta = &old.meta
 		}
 		if oldMeta != nil && p.usePositive(target, *oldMeta) {
+			logResolution(ctx, resolutionStep{Event: "cache_hit", Host: target.host.name, Positive: "usable"})
 			p.metrics.hits.Add(1)
 			serveEntry(w, req, target.path, old, "HIT")
 			old.file.Close()
 			return
 		}
 		result := p.resolve(ctx, target, http.MethodHead, oldMeta, snap.miss, budget)
-		if mayServeStale(old, target, result.failure) {
+		refusal := checkPositiveStale(ctx, old, target, result.failure)
+		if refusal.reason == "" {
 			serveEntry(w, req, target.path, old, "STALE")
 			old.file.Close()
 			return
@@ -418,7 +483,7 @@ func (p *proxy) serveHead(w http.ResponseWriter, req *http.Request, target origi
 			return
 		}
 		if result.response == nil {
-			p.replyFailure(w, p.withStaleMiss(r, snap.miss, result.failure))
+			p.replyFailure(w, p.withStaleMiss(ctx, target.host, snap.miss, result.failure))
 			return
 		}
 		defer result.response.Body.Close()
@@ -444,9 +509,11 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 		return resolved{upstreamResult: upstreamResult{failure: failure{status: http.StatusGatewayTimeout}}}
 	}
 	if !u.includes(object) {
+		logResolution(ctx, resolutionStep{Event: "lookup_skipped", Host: target.host.name, Reason: "excluded_path"})
 		return missResult
 	}
 	if matches(u.absent, object) {
+		logResolution(ctx, resolutionStep{Event: "lookup_skipped", Host: target.host.name, Reason: "configured_absence"})
 		p.metrics.negativeHits.Add(1)
 		return missResult
 	}
@@ -454,17 +521,50 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 	registered := p.eagerChecks.matches(m)
 	key := target.cacheKey()
 	now := time.Now()
+	selection := resolutionStep{Event: "source_plan", Host: target.host.name, Positive: "missing", Negative: "missing"}
+	if old != nil {
+		selection.Positive = "needs_revalidation"
+	}
 	if !u.hasEndpoint(miss.Endpoint) {
+		if !miss.Until.IsZero() {
+			selection.Negative = "invalid_endpoint"
+		}
 		miss = absence{}
 	}
 	freshMiss := now.Before(miss.Until)
+	if freshMiss {
+		selection.Negative = "fresh"
+	} else if !miss.Until.IsZero() {
+		selection.Negative = "expired"
+	}
 	eagerCheckDue := registered && (miss.Endpoint != u.authority.id || !now.Before(miss.CheckedAt.Add(u.eagerCache.negative)))
-	originOnly := !miss.Until.IsZero() && (!freshMiss || eagerCheckDue) ||
-		old != nil && m.mutable()
+	recheck := ""
+	switch {
+	case !miss.Until.IsZero() && !freshMiss:
+		recheck = "expired_negative_cache"
+	case !miss.Until.IsZero() && eagerCheckDue:
+		recheck = "eager_negative_revalidation"
+	case old != nil && m.mutable():
+		recheck = "mutable_cached_object"
+	}
+	originOnly := recheck != ""
 	if freshMiss && !originOnly {
+		selection.Route = "negative_cache"
+		logResolution(ctx, selection)
 		p.metrics.negativeHits.Add(1)
 		return missResult
 	}
+	switch {
+	case target.exactURL != nil:
+		selection.Route, selection.Reason = "origin_only", "exact_redirect_target"
+	case originOnly:
+		selection.Route, selection.Reason = "origin_only", recheck
+	case len(u.mirrors) == 0:
+		selection.Route, selection.Reason = "origin_only", "no_mirror_configured"
+	default:
+		selection.Route = "mirror_first"
+	}
+	logResolution(ctx, selection)
 	plan := sourcePlan{
 		originOnly: originOnly || target.exactURL != nil, verifyMirror: registered, mutable: m.mutable(),
 		reuseShared: old == nil && miss.Until.IsZero() && target.exactURL == nil,
@@ -481,6 +581,9 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 			p.rememberMiss(ctx, target, key, result)
 		}
 	} else if result.failure.status != 0 && freshMiss && originOnly {
+		logResolution(ctx, resolutionStep{Event: "negative_cache_used", Host: target.host.name,
+			Reason: "negative_entry_still_fresh", Status: http.StatusNotFound, CauseStatus: result.failure.status,
+			CacheAge: cacheAgeSeconds(miss.CheckedAt)})
 		p.metrics.negativeHits.Add(1)
 		return missResult
 	}
@@ -501,15 +604,25 @@ func (p *proxy) resolveUpstream(ctx context.Context, target originObject, method
 	}
 	for i := 0; i <= len(sources); i++ {
 		source := authority
+		role := "origin"
 		if i < len(sources) {
 			source = sources[i]
+			role = "mirror"
 		}
+		logResolution(ctx, resolutionStep{Event: "source_selected", Host: source.name, Role: role})
 		var result upstreamResult
 		var stop bool
 		if plan.reuseShared && ctx.Err() == nil {
 			result = p.reuseSource(ctx, target, source, plan.verifyMirror)
 			if result.failure == storageUnavailable {
 				return result
+			}
+			if result.cached.file != nil || result.cachedMiss {
+				status := http.StatusOK
+				if result.cachedMiss {
+					status = http.StatusNotFound
+				}
+				logResolution(ctx, resolutionStep{Event: "shared_source_cache_hit", Host: source.name, Status: status})
 			}
 		}
 		if result.endpoint == "" {
@@ -518,6 +631,7 @@ func (p *proxy) resolveUpstream(ctx context.Context, target originObject, method
 		if result.endpoint != "" {
 			if plan.verifyMirror && source.id != u.authority.id && result.endpoint != u.authority.id && result.redirect == nil &&
 				(plan.mutable || result.failure.status == http.StatusNotFound) {
+				logResolution(ctx, resolutionStep{Event: "source_selected", Host: authority.name, Role: "origin", Reason: "verify_mirror"})
 				check, _ := p.trySource(ctx, target, authority, method, old, budget)
 				if check.endpoint != "" {
 					if result.response != nil {
