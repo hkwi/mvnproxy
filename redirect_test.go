@@ -624,11 +624,52 @@ func TestSourceCooldownAllowsOnlyIndependentFallback(t *testing.T) {
 		res := request(t, client, "GET", base+route+"limited.jar", nil)
 		body(t, res, 429)
 		seconds, _ := strconv.Atoi(res.Header.Get("Retry-After"))
-		if seconds < 18 || seconds > 20 {
+		if seconds < 28 || seconds > 30 {
 			t.Fatalf("Retry-After = %q; want earliest source resumption", res.Header.Get("Retry-After"))
 		}
 	}
 	if mirrorCalls.Load() != 1 || canonicalCalls.Load() != 3 {
 		t.Fatalf("mirror requests=%d canonical requests=%d", mirrorCalls.Load(), canonicalCalls.Load())
+	}
+}
+
+func TestCooldownBackoffOnRoutedRedirectDestination(t *testing.T) {
+	var originCalls, redirectCalls atomic.Int64
+	dest := remote(t, func(w http.ResponseWriter, _ *http.Request) {
+		originCalls.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	src := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		redirectCalls.Add(1)
+		http.Redirect(w, r, dest+r.URL.Path, http.StatusFound)
+	})
+	p, _, _ := launch(t, testConfig(t, src, hostConfig{RedirectOrigins: []string{dest}}))
+	head := func() *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, httptest.NewRequest(http.MethodHead, route+object, nil))
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("got HTTP %d, want 429", w.Code)
+		}
+		return w
+	}
+	head()
+	g := p.destinations[origin(httpsHost(hostOf(dest)))]
+	initial := g.deadline()
+	for range 99 {
+		head()
+	}
+	if got := g.deadline(); !got.Equal(initial) {
+		t.Fatalf("deadline changed before the 100th rejection: %v", got)
+	}
+	res := head()
+	if seconds, _ := strconv.Atoi(res.Header().Get("Retry-After")); seconds < 59 || seconds > 60 {
+		t.Fatalf("Retry-After = %q, want about 60 seconds", res.Header().Get("Retry-After"))
+	}
+	if originCalls.Load() != 1 || redirectCalls.Load() != 101 {
+		t.Fatalf("unexpected routed requests: destination %d, source %d", originCalls.Load(), redirectCalls.Load())
+	}
+	if srcGate := p.destinations[origin(httpsHost(hostOf(src)))]; !srcGate.deadline().IsZero() {
+		t.Fatalf("extended the redirect source instead of its destination: %v", srcGate.deadline())
 	}
 }

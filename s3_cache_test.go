@@ -289,6 +289,48 @@ func TestS3CacheSharesUpstreamCooldown(t *testing.T) {
 	}
 }
 
+func TestS3CacheSharesCooldownBackoffDeadline(t *testing.T) {
+	_, opts := testS3(t)
+	var calls atomic.Int64
+	upstream := remote(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	c := testConfig(t, upstream)
+	c.S3Cache = opts
+	a, initial, aClient := launch(t, c)
+	body(t, request(t, aClient, "HEAD", initial+route+object, nil), 429)
+	ctx := context.Background()
+	dest := origin(httpsHost(hostOf(upstream)))
+	scope := a.cooldownScope(dest)
+	first, err := a.shared.loadCooldown(ctx, scope)
+	if err != nil || first.OpenedAt.IsZero() || !first.deadline().Equal(first.OpenedAt.Add(30*time.Second)) {
+		t.Fatalf("initial shared cooldown = %+v, error %v", first, err)
+	}
+
+	c.CacheDir = t.TempDir()
+	_, second, bClient := launch(t, c)
+	for range 99 {
+		body(t, request(t, bClient, "HEAD", second+route+object, nil), 429)
+	}
+	unchanged, err := a.shared.loadCooldown(ctx, scope)
+	if err != nil || unchanged != first {
+		t.Fatalf("shared cooldown changed before reaching threshold: %+v, error %v", unchanged, err)
+	}
+	body(t, request(t, bClient, "HEAD", second+route+object, nil), 429)
+	extended, err := a.shared.loadCooldown(ctx, scope)
+	if err != nil || !extended.OpenedAt.Equal(first.OpenedAt) || !extended.deadline().Equal(first.OpenedAt.Add(time.Minute)) {
+		t.Fatalf("extended shared cooldown = %+v, error %v", extended, err)
+	}
+
+	c.CacheDir = t.TempDir()
+	d, third, dClient := launch(t, c)
+	body(t, request(t, dClient, "HEAD", third+route+object, nil), 429)
+	if until := d.destinations[dest].deadline(); calls.Load() != 1 || !until.Equal(extended.deadline()) {
+		t.Fatalf("replica deadline = %v, upstream contacted %d times", until, calls.Load())
+	}
+}
+
 func TestS3CacheDoesNotResumeFromChangedObject(t *testing.T) {
 	state, opts := testS3(t)
 	var calls atomic.Int64
