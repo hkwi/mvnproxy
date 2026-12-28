@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,9 +45,28 @@ type cacheReader interface {
 	io.Closer
 }
 
+type localCacheFile struct {
+	*os.File
+	cache *diskCache
+	entry *list.Element
+}
+
+func (f *localCacheFile) markUsed() {
+	d := f.cache
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	item := f.entry.Value.(*cacheItem)
+	if d.items[item.key] == f.entry {
+		item.lastUsedAt = time.Now()
+		d.order.MoveToBack(f.entry)
+	}
+}
+
 type cacheItem struct {
 	key         string
-	at          time.Time
+	storedAt    time.Time
+	admittedAt  time.Time
+	lastUsedAt  time.Time
 	size        int64
 	componentID string
 }
@@ -61,6 +81,8 @@ type diskCache struct {
 	bytes        int64
 	components   map[string]int
 	unclassified int
+	evictions    cacheEvictions
+	diskFull     atomic.Uint64
 }
 
 func digest(s string) string {
@@ -107,9 +129,10 @@ func openCache(c serverConfig) (*diskCache, error) {
 		if err != nil {
 			return nil, err
 		}
-		items = append(items, cacheItem{key: key, at: info.ModTime(), size: info.Size()})
+		written := info.ModTime()
+		items = append(items, cacheItem{key: key, size: info.Size(), admittedAt: written, lastUsedAt: written})
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
+	sort.Slice(items, func(i, j int) bool { return items[i].lastUsedAt.Before(items[j].lastUsedAt) })
 	for _, item := range items {
 		d.add(item)
 	}
@@ -117,16 +140,19 @@ func openCache(c serverConfig) (*diskCache, error) {
 		return nil, err
 	}
 	for e := d.order.Front(); e != nil; e = e.Next() {
-		item := e.Value.(cacheItem)
+		item := e.Value.(*cacheItem)
 		f, err := os.Open(filepath.Join(d.dir, item.key))
 		if err != nil {
 			continue
 		}
 		r, err := readRecord(f, item.size)
 		f.Close()
-		if err == nil && r.ComponentID != "" {
+		if err != nil {
+			continue
+		}
+		item.storedAt = r.StoredAt
+		if r.ComponentID != "" {
 			item.componentID = r.ComponentID
-			e.Value = item
 			d.unclassified--
 			d.countComponent(item.componentID, 1)
 		}
@@ -155,14 +181,14 @@ func (d *diskCache) countComponent(id string, delta int) {
 
 func (d *diskCache) add(item cacheItem) {
 	d.forget(item.key)
-	d.items[item.key] = d.order.PushBack(item)
+	d.items[item.key] = d.order.PushBack(&item)
 	d.bytes += item.size
 	d.countComponent(item.componentID, 1)
 }
 
 func (d *diskCache) forget(key string) {
 	if e := d.items[key]; e != nil {
-		item := e.Value.(cacheItem)
+		item := e.Value.(*cacheItem)
 		d.bytes -= item.size
 		d.countComponent(item.componentID, -1)
 		delete(d.items, key)
@@ -172,11 +198,17 @@ func (d *diskCache) forget(key string) {
 
 func (d *diskCache) prune() error {
 	for d.bytes > d.maxBytes || d.order.Len() > d.maxItems {
-		key := d.order.Front().Value.(cacheItem).key
-		if err := os.Remove(filepath.Join(d.dir, key)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		reason := evictionEntries
+		if d.bytes > d.maxBytes {
+			reason = evictionBytes
+		}
+		item := d.order.Front().Value.(*cacheItem)
+		if err := os.Remove(filepath.Join(d.dir, item.key)); err == nil {
+			d.evictions[reason].observe(time.Since(item.admittedAt))
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		d.forget(key)
+		d.forget(item.key)
 	}
 	return nil
 }
@@ -192,6 +224,9 @@ func (d *diskCache) invalidate(key string) error {
 }
 
 func (d *diskCache) open(key string) (diskEntry, error) {
+	d.mu.Lock()
+	entry := d.items[key]
+	d.mu.Unlock()
 	f, err := os.Open(filepath.Join(d.dir, key))
 	if err != nil {
 		return diskEntry{}, err
@@ -199,6 +234,9 @@ func (d *diskCache) open(key string) (diskEntry, error) {
 	info, err := f.Stat()
 	if err == nil {
 		if r, err := readRecord(f, info.Size()); err == nil {
+			if entry != nil {
+				return diskEntry{&localCacheFile{File: f, cache: d, entry: entry}, r}, nil
+			}
 			return diskEntry{f, r}, nil
 		}
 	}
@@ -219,7 +257,9 @@ func readRecord(f *os.File, size int64) (record, error) {
 }
 
 func (d *diskCache) staging() (*os.File, error) {
-	return os.CreateTemp(d.stage, "fill-")
+	f, err := os.CreateTemp(d.stage, "fill-")
+	d.observeWriteError(err)
+	return f, err
 }
 
 func writeRecord(f *os.File, r record) error {
@@ -236,7 +276,8 @@ func writeRecord(f *os.File, r record) error {
 	return err
 }
 
-func (d *diskCache) commit(f *os.File, key string, r record) error {
+func (d *diskCache) commit(f *os.File, key string, r record) (err error) {
+	defer func() { d.observeWriteError(err) }()
 	if err := writeRecord(f, r); err != nil {
 		return err
 	}
@@ -245,6 +286,7 @@ func (d *diskCache) commit(f *os.File, key string, r record) error {
 	if err := os.Rename(f.Name(), filepath.Join(d.dir, key)); err != nil {
 		return err
 	}
-	d.add(cacheItem{key: key, at: r.StoredAt, size: r.Length + headerSize, componentID: r.ComponentID})
+	now := time.Now()
+	d.add(cacheItem{key: key, storedAt: r.StoredAt, admittedAt: now, lastUsedAt: now, size: r.Length + headerSize, componentID: r.ComponentID})
 	return d.prune()
 }

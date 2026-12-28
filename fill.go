@@ -241,7 +241,7 @@ func (p *proxy) fillOrigin(ctx context.Context, f *fill, target originObject, bu
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	f.publish(tmp, meta, label)
 
-	n, err := copyToFill(ctx, f, tmp, reader, meta.Length, p.MaxObjectBytes)
+	n, err := p.cache.copyToFill(ctx, f, tmp, reader, meta.Length, p.MaxObjectBytes)
 	if err != nil {
 		p.log.Warn("cache fill incomplete", "upstream", result.source, "key", key, "bytes", n, "error", err)
 		return failure{status: http.StatusBadGateway}
@@ -338,7 +338,7 @@ func mayStore(h http.Header) bool {
 	return true
 }
 
-func copyToFill(ctx context.Context, f *fill, out *os.File, in io.Reader, expected, limit int64) (int64, error) {
+func (d *diskCache) copyToFill(ctx context.Context, f *fill, out *os.File, in io.Reader, expected, limit int64) (int64, error) {
 	buf := make([]byte, 64<<10)
 	var written int64
 	for {
@@ -351,6 +351,7 @@ func copyToFill(ctx context.Context, f *fill, out *os.File, in io.Reader, expect
 				return written, errors.New("upstream response exceeded its size limit")
 			}
 			if _, werr := out.WriteAt(buf[:n], headerSize+written); werr != nil {
+				d.observeWriteError(werr)
 				return written, werr
 			}
 			written += int64(n)
@@ -420,7 +421,7 @@ func (p *proxy) serveFill(w http.ResponseWriter, req *http.Request, f *fill, obj
 				if state.meta.Length >= 0 {
 					w.Header().Set("Content-Length", strconv.FormatInt(state.meta.Length, 10))
 				}
-				w.WriteHeader(http.StatusOK)
+				trackCacheResponse(w, state.file).WriteHeader(http.StatusOK)
 				started = true
 			}
 			n, err := io.Copy(w, io.NewSectionReader(state.file, headerSize+sent, sendable-sent))
