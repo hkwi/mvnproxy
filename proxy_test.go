@@ -228,12 +228,25 @@ func TestRateLimitDoesNotRotateEgressOrAliases(t *testing.T) {
 	c := testConfig(t, limited, hostConfig{Proxies: []string{"direct", unexpected.URL}})
 	c.hosts["alias.invalid"] = &hostConfig{SameAs: hostOf(limited)}
 	_, base, client := launch(t, c)
-	for _, path := range []string{route + object, route + "other.jar", "/alias.invalid/" + object} {
-		res := request(t, client, "GET", base+path, nil)
+	for i, attempt := range []struct{ method, path string }{
+		{http.MethodGet, route + object},
+		{http.MethodHead, route + "other.jar"},
+		{http.MethodGet, "/alias.invalid/" + object},
+	} {
+		res := request(t, client, attempt.method, base+attempt.path, nil)
 		seconds, _ := strconv.Atoi(res.Header.Get("Retry-After"))
 		body(t, res, 429)
 		if seconds < 29 || seconds > 30 {
 			t.Fatalf("bad Retry-After %d", seconds)
+		}
+		breaker := res.Header.Get("X-Mvnproxy-Circuit-Breaker")
+		rejected := res.Header.Get("X-Mvnproxy-Cooldown-Rejections")
+		if i == 0 {
+			if breaker != "" || rejected != "" {
+				t.Fatalf("upstream 429 has breaker headers: %v", res.Header)
+			}
+		} else if breaker != "open" || rejected != strconv.Itoa(i) {
+			t.Fatalf("blocked attempt %d: expected open breaker and local count, got %v", i, res.Header)
 		}
 	}
 	if a.Load() != 1 || b.Load() != 0 {

@@ -199,9 +199,10 @@ type gate struct {
 func newGate(size int) *gate { return &gate{slots: make(chan struct{}, size)} }
 
 type failure struct {
-	status int
-	until  time.Time
-	stale  bool
+	status             int
+	until              time.Time
+	stale              bool
+	cooldownRejections uint64
 }
 
 func (g *gate) acquire(ctx context.Context, maxWait time.Duration) func() {
@@ -366,17 +367,17 @@ func (s *upstreamClient) rejectCooldown(ctx context.Context, source *sourceCoold
 	if blockedBy := source.blockedBy(now); blockedBy != "" {
 		dest = blockedBy
 	}
-	window, extended := s.destinations[dest].reject(now, s.defaultCooldown)
-	until := window.deadline()
-	if until.IsZero() {
+	window, rejected, extended := s.destinations[dest].reject(now, s.defaultCooldown)
+	if rejected == 0 {
 		return failure{}
 	}
+	until := window.deadline()
 	source.block(dest, until)
 	if extended {
 		s.log.Info("upstream circuit breaker extended", "origin", dest, "backoff_seconds", window.Backoff.Seconds(), "resume_at", until)
 		s.storeCooldown(ctx, dest, window)
 	}
-	return failure{status: http.StatusTooManyRequests, until: until}
+	return failure{status: http.StatusTooManyRequests, until: until, cooldownRejections: rejected}
 }
 
 func (s *upstreamClient) request(ctx context.Context, u, egress *originResolver, source *sourceCooldown, target *url.URL, method, key string, old *record) (*http.Response, failure) {

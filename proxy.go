@@ -273,6 +273,10 @@ func writeFailure(w http.ResponseWriter, fail failure) {
 			sec++
 		}
 		w.Header().Set("Retry-After", strconv.FormatInt(sec, 10))
+		if fail.cooldownRejections != 0 {
+			w.Header().Set("X-Mvnproxy-Circuit-Breaker", "open")
+			w.Header().Set("X-Mvnproxy-Cooldown-Rejections", strconv.FormatUint(fail.cooldownRejections, 10))
+		}
 	}
 	http.Error(w, http.StatusText(fail.status), fail.status)
 }

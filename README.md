@@ -29,6 +29,10 @@ not for the Nexus UI, API, or on-disk data format.
   serve a request, without retrying via an equivalent hostname or another
   egress proxy. Blocked attempts are counted per upstream per proxy process;
   an S3 cache shares the start time and resulting deadline across replicas.
+  A 429 caused by the breaker includes `X-Mvnproxy-Circuit-Breaker: open`
+  and `X-Mvnproxy-Cooldown-Rejections`, the current window's local count
+  including the blocked attempt. These headers are absent on an upstream
+  429; both kinds of 429 still include `Retry-After`.
 - **Upstream concurrency control.** Each destination has a shared limit for
   in-flight HTTP requests, including response bodies and redirect hops.
   This bounds HTTP/2 requests independently of the TCP connection limit.

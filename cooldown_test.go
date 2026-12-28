@@ -15,7 +15,7 @@ func TestCooldownBackoffHasFixedStartAndCap(t *testing.T) {
 	for n := 1; n <= 12800; n++ {
 		before := c.deadline()
 		now = before.Add(-time.Millisecond)
-		next, extended := c.reject(now, 30*time.Second)
+		next, rejected, extended := c.reject(now, 30*time.Second)
 		want := time.Duration(0)
 		switch n {
 		case 100:
@@ -37,17 +37,17 @@ func TestCooldownBackoffHasFixedStartAndCap(t *testing.T) {
 		if want != 0 {
 			deadline = start.Add(want)
 		}
-		if !next.deadline().Equal(deadline) || extended != (want != 0) {
-			t.Fatalf("after %d rejected requests: deadline %v (extended %v), want %v", n, next.deadline(), extended, deadline)
+		if !next.deadline().Equal(deadline) || rejected != uint64(n) || extended != (want != 0) {
+			t.Fatalf("after %d rejected requests: count %d, deadline %v (extended %v), want deadline %v", n, rejected, next.deadline(), extended, deadline)
 		}
 	}
 
 	now = start.Add(time.Hour)
-	if next, _ := c.reject(now, 30*time.Second); !next.deadline().IsZero() {
+	if next, rejected, _ := c.reject(now, 30*time.Second); !next.deadline().IsZero() || rejected != 0 {
 		t.Fatalf("expired cooldown rejected request until %v", next.deadline())
 	}
 	c.pause(now, cooldownWindow{OpenedAt: now, MinUntil: now.Add(30 * time.Second)})
-	if next, extended := c.reject(now, 30*time.Second); extended || !next.deadline().Equal(now.Add(30*time.Second)) {
+	if next, rejected, extended := c.reject(now, 30*time.Second); extended || rejected != 1 || !next.deadline().Equal(now.Add(30*time.Second)) {
 		t.Fatal("new cooldown inherited rejected requests")
 	}
 }
@@ -58,7 +58,7 @@ func TestCooldownBackoffPreservesLongRetryAfter(t *testing.T) {
 	var c cooldown
 	c.pause(start, cooldownWindow{OpenedAt: start, MinUntil: long})
 	for n := 0; n < 6400; n++ {
-		next, extended := c.reject(start.Add(time.Hour), 30*time.Second)
+		next, _, extended := c.reject(start.Add(time.Hour), 30*time.Second)
 		if extended || !next.deadline().Equal(long) {
 			t.Fatalf("rejected request %d changed upstream deadline to %v", n+1, next.deadline())
 		}
@@ -75,7 +75,7 @@ func TestCooldownBackoffCountsConcurrentRejections(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, extended := c.reject(start.Add(time.Second), 30*time.Second); extended {
+			if _, _, extended := c.reject(start.Add(time.Second), 30*time.Second); extended {
 				extensions.Add(1)
 			}
 		}()

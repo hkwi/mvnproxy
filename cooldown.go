@@ -59,27 +59,29 @@ func (c *cooldown) pause(now time.Time, window cooldownWindow) (cooldownWindow, 
 	return c.window, opened
 }
 
-func (c *cooldown) reject(now time.Time, base time.Duration) (cooldownWindow, bool) {
+func (c *cooldown) reject(now time.Time, base time.Duration) (cooldownWindow, uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	previous := c.window.deadline()
 	if !previous.After(now) {
-		return cooldownWindow{}, false
+		return cooldownWindow{}, 0, false
 	}
-	if c.window.OpenedAt.IsZero() || c.window.Backoff == maxCooldownBackoff || c.rejected == ^uint64(0) {
-		return c.window, false
+	if c.rejected != ^uint64(0) {
+		c.rejected++
 	}
-	c.rejected++
+	if c.window.OpenedAt.IsZero() || c.window.Backoff == maxCooldownBackoff {
+		return c.window, c.rejected, false
+	}
 	step := c.rejected / firstCooldownBackoff
 	if step == 0 || step&(step-1) != 0 || c.rejected%firstCooldownBackoff != 0 {
-		return c.window, false
+		return c.window, c.rejected, false
 	}
 	backoff := min(base, maxCooldownBackoff)
 	for n := bits.Len64(step); n > 0 && backoff < maxCooldownBackoff; n-- {
 		backoff = min(backoff*2, maxCooldownBackoff)
 	}
 	c.window.Backoff = max(c.window.Backoff, backoff)
-	return c.window, c.window.deadline().After(previous)
+	return c.window, c.rejected, c.window.deadline().After(previous)
 }
 
 type sourceCooldown struct {

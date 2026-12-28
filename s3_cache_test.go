@@ -325,7 +325,11 @@ func TestS3CacheSharesCooldownBackoffDeadline(t *testing.T) {
 
 	c.CacheDir = t.TempDir()
 	d, third, dClient := launch(t, c)
-	body(t, request(t, dClient, "HEAD", third+route+object, nil), 429)
+	res := request(t, dClient, "HEAD", third+route+object, nil)
+	body(t, res, 429)
+	if count := res.Header.Get("X-Mvnproxy-Cooldown-Rejections"); count != "1" {
+		t.Fatalf("expected a local rejection count of 1 on a new replica, got %q", count)
+	}
 	if until := d.destinations[dest].deadline(); calls.Load() != 1 || !until.Equal(extended.deadline()) {
 		t.Fatalf("replica deadline = %v, upstream contacted %d times", until, calls.Load())
 	}
