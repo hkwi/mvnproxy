@@ -4,16 +4,173 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func checkCacheAgeMetric(t *testing.T, cache *diskCache, name string, since time.Time) {
+	t.Helper()
+	var minAge, maxAge int64
+	if !since.IsZero() {
+		minAge = int64(time.Since(since) / time.Second)
+	}
+	w := httptest.NewRecorder()
+	(&metrics{}).serve(w, cache, 0)
+	if !since.IsZero() {
+		maxAge = int64(time.Since(since) / time.Second)
+	}
+	text := w.Body.String()
+	if !strings.Contains(text, "# TYPE "+name+" gauge\n") {
+		t.Fatalf("missing %s gauge type in metrics:\n%s", name, text)
+	}
+	_, value, ok := strings.Cut(text, "\n"+name+" ")
+	if !ok {
+		t.Fatalf("missing %s in metrics:\n%s", name, text)
+	}
+	value, _, _ = strings.Cut(value, "\n")
+	age, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || age < minAge || age > maxAge {
+		t.Fatalf("%s=%q; want %d to %d seconds", name, value, minAge, maxAge)
+	}
+}
+
+func commitTestCacheObject(t *testing.T, cache *diskCache, object string, storedAt time.Time) {
+	t.Helper()
+	f, err := cache.staging()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt([]byte("x"), headerSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.commit(f, digest(object), record{StoredAt: storedAt, Length: 1}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOldestCacheEntryAgeMetric(t *testing.T) {
+	c := defaultServerConfig()
+	c.CacheDir = t.TempDir()
+	c.MaxObjectBytes = 1
+	c.MaxCacheBytes = 2 * (headerSize + c.MaxObjectBytes)
+	cache, err := openCache(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAge := func(oldest time.Time) {
+		t.Helper()
+		checkCacheAgeMetric(t, cache, "maven_proxy_cache_oldest_entry_age_seconds", oldest)
+	}
+	put := func(object string, storedAt time.Time) {
+		t.Helper()
+		commitTestCacheObject(t, cache, object, storedAt)
+	}
+	start := time.Now().Add(-5 * time.Hour)
+	checkAge(time.Time{})
+	put("recent", start.Add(3*time.Hour))
+	put("old", start)
+	checkAge(start)
+	put("new", start.Add(time.Hour))
+	checkAge(start)
+	put("newest", start.Add(2*time.Hour))
+	checkAge(start.Add(time.Hour))
+	cache, err = openCache(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAge(start.Add(time.Hour))
+	put("new", start.Add(3*time.Hour))
+	checkAge(start.Add(2 * time.Hour))
+	for _, object := range []string{"new", "newest"} {
+		if err := cache.invalidate(digest(object)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkAge(time.Time{})
+}
+
+func TestLongestCacheIdleMetricTracksUseWithoutRefreshingStoredAge(t *testing.T) {
+	const idleMetric = "maven_proxy_cache_longest_idle_seconds"
+	const ageMetric = "maven_proxy_cache_oldest_entry_age_seconds"
+	c := defaultServerConfig()
+	c.CacheDir = t.TempDir()
+	cache, err := openCache(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCacheAgeMetric(t, cache, idleMetric, time.Time{})
+	start := time.Now().Add(-5 * time.Hour)
+	oldWrite, newWrite := start.Add(time.Hour), start.Add(2*time.Hour)
+	for object, writtenAt := range map[string]time.Time{"old.jar": oldWrite, "new.jar": newWrite} {
+		commitTestCacheObject(t, cache, object, writtenAt.Add(-time.Hour))
+		if err := os.Chtimes(filepath.Join(cache.dir, digest(object)), writtenAt, writtenAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache, err = openCache(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCacheAgeMetric(t, cache, idleMetric, oldWrite)
+	checkCacheAgeMetric(t, cache, ageMetric, start)
+	entry, err := cache.open(digest("old.jar"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer entry.file.Close()
+	w := httptest.NewRecorder()
+	serveEntry(w, httptest.NewRequest(http.MethodHead, "/old.jar", nil), "old.jar", entry, "HIT")
+	if w.Code != http.StatusOK {
+		t.Fatalf("cached HEAD status=%d", w.Code)
+	}
+	checkCacheAgeMetric(t, cache, idleMetric, newWrite)
+	checkCacheAgeMetric(t, cache, ageMetric, start)
+	cache, err = openCache(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCacheAgeMetric(t, cache, idleMetric, oldWrite)
+}
+
+func TestServingReplacedCacheFileDoesNotPromoteReplacement(t *testing.T) {
+	c := defaultServerConfig()
+	c.CacheDir = t.TempDir()
+	c.MaxEntries = 2
+	cache, err := openCache(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedAt := time.Now()
+	commitTestCacheObject(t, cache, "first.jar", storedAt)
+	old, err := cache.open(digest("first.jar"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.file.Close()
+	commitTestCacheObject(t, cache, "first.jar", storedAt)
+	commitTestCacheObject(t, cache, "second.jar", storedAt)
+	w := httptest.NewRecorder()
+	serveEntry(w, httptest.NewRequest(http.MethodGet, "/first.jar", nil), "first.jar", old, "HIT")
+	if w.Code != http.StatusOK || w.Body.String() != "x" {
+		t.Fatalf("serving the open cache file: status=%d body=%q", w.Code, w.Body.String())
+	}
+	commitTestCacheObject(t, cache, "third.jar", storedAt)
+	if _, err := os.Stat(filepath.Join(cache.dir, digest("first.jar"))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the replacement should still be least recently used, stat error=%v", err)
+	}
+}
 
 func TestResponseMetricsAndCircuitBreakerLog(t *testing.T) {
 	mirror := remote(t, func(w http.ResponseWriter, r *http.Request) {

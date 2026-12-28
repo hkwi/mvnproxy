@@ -114,6 +114,46 @@ func await(t *testing.T, ch <-chan struct{}) {
 	}
 }
 
+func TestCacheEvictsLeastRecentlyServedObject(t *testing.T) {
+	var calls atomic.Int64
+	up := remote(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, "x")
+	})
+	c := testConfig(t, up, hostConfig{ImmutableReleases: true})
+	c.MaxObjectBytes = 1
+	c.MaxCacheBytes = 2 * (headerSize + c.MaxObjectBytes)
+	p, base, client := launch(t, c)
+	const second = "org/example/other/1/other-1.jar"
+	const third = "org/example/other/2/other-2.jar"
+	get := func(path, wantCache string) {
+		t.Helper()
+		res := request(t, client, http.MethodGet, base+route+path, nil)
+		if got := body(t, res, http.StatusOK); got != "x" || res.Header.Get("X-Cache") != wantCache {
+			t.Fatalf("GET %s: body=%q cache=%q; want x and %s", path, got, res.Header.Get("X-Cache"), wantCache)
+		}
+	}
+	get(object, "MISS")
+	get(second, "MISS")
+	get(object, "HIT")
+	host, path, ok := p.clientMounts.lookup(route + second)
+	if !ok {
+		t.Fatal("repository route missing")
+	}
+	entry, err := p.cache.open((originObject{host: host, path: path}).cacheKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.file.Close()
+	body(t, request(t, client, http.MethodGet, base+route+second, map[string]string{"Range": "bytes=10-"}), http.StatusRequestedRangeNotSatisfiable)
+	get(third, "MISS")
+	get(object, "HIT")
+	get(second, "MISS")
+	if n := calls.Load(); n != 4 {
+		t.Fatalf("upstream requests=%d; want 4", n)
+	}
+}
+
 func TestStreamingCoalescesAndPersists(t *testing.T) {
 	release := make(chan struct{})
 	var calls atomic.Int64

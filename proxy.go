@@ -631,6 +631,25 @@ func setStaleHeaders(h http.Header) {
 	h.Set("Warning", `110 maven-cache-proxy "Response is stale"`)
 }
 
+type cacheResponseWriter struct {
+	http.ResponseWriter
+	file *localCacheFile
+}
+
+func trackCacheResponse(w http.ResponseWriter, file cacheReader) http.ResponseWriter {
+	if local, ok := file.(*localCacheFile); ok {
+		return &cacheResponseWriter{ResponseWriter: w, file: local}
+	}
+	return w
+}
+
+func (w *cacheResponseWriter) WriteHeader(status int) {
+	if status >= 200 && status < 300 || status == http.StatusNotModified {
+		w.file.markUsed()
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
 func serveEntry(w http.ResponseWriter, req *http.Request, object string, entry diskEntry, label string) {
 	setHeaders(w, entry.meta, label)
 	mod, _ := http.ParseTime(entry.meta.LastModified)
@@ -638,5 +657,6 @@ func serveEntry(w http.ResponseWriter, req *http.Request, object string, entry d
 		f.serve(w, req, object, mod, entry.meta.Length)
 		return
 	}
-	http.ServeContent(w, req, path.Base(object), mod, io.NewSectionReader(entry.file, headerSize, entry.meta.Length))
+	http.ServeContent(trackCacheResponse(w, entry.file), req, path.Base(object), mod,
+		io.NewSectionReader(entry.file, headerSize, entry.meta.Length))
 }

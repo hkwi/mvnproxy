@@ -70,6 +70,7 @@ func (m *metrics) serve(w http.ResponseWriter, cache *diskCache, activeFills int
 		fmt.Fprintf(w, "maven_proxy_%s_total %d\n", v.name, v.count.Load())
 	}
 	fmt.Fprintf(w, "# TYPE maven_proxy_active_fills gauge\nmaven_proxy_active_fills %d\n", activeFills)
+	cache.telemetry().write(w)
 	const responses = "maven_proxy_upstream_responses_total"
 	fmt.Fprintf(w, "# TYPE %s counter\n", responses)
 	for _, name := range slices.Sorted(maps.Keys(m.upstreams)) {
