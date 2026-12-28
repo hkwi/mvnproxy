@@ -33,6 +33,9 @@ type record struct {
 	ETag         string
 	LastModified string
 	CacheControl string
+	RedirectURL  string        `json:",omitempty"`
+	RedirectCode int           `json:",omitempty"`
+	RedirectTTL  time.Duration `json:",omitempty"`
 }
 
 type diskEntry struct {
