@@ -539,6 +539,7 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 	}
 	eagerCheckDue := registered && (miss.Endpoint != u.authority.id || !now.Before(miss.CheckedAt.Add(u.eagerCache.negative)))
 	recheck := ""
+	var mirrorOnRateLimit bool
 	switch {
 	case !miss.Until.IsZero() && !freshMiss:
 		recheck = "expired_negative_cache"
@@ -546,6 +547,7 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 		recheck = "eager_negative_revalidation"
 	case old != nil && m.mutable():
 		recheck = "mutable_cached_object"
+		mirrorOnRateLimit = m.kind == mavenMetadata && path.Base(object) == "maven-metadata.xml" && len(u.mirrors) != 0
 	}
 	originOnly := recheck != ""
 	if freshMiss && !originOnly {
@@ -557,6 +559,8 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 	switch {
 	case target.exactURL != nil:
 		selection.Route, selection.Reason = "origin_only", "exact_redirect_target"
+	case mirrorOnRateLimit:
+		selection.Route, selection.Reason = "origin_then_mirror_on_429", recheck
 	case originOnly:
 		selection.Route, selection.Reason = "origin_only", recheck
 	case len(u.mirrors) == 0:
@@ -567,7 +571,7 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 	logResolution(ctx, selection)
 	plan := sourcePlan{
 		originOnly: originOnly || target.exactURL != nil, verifyMirror: registered, mutable: m.mutable(),
-		reuseShared: old == nil && miss.Until.IsZero() && target.exactURL == nil,
+		reuseShared: old == nil && miss.Until.IsZero() && target.exactURL == nil, mirrorOnRateLimit: mirrorOnRateLimit,
 	}
 	if method == http.MethodHead {
 		old = nil
@@ -592,6 +596,7 @@ func (p *proxy) resolve(ctx context.Context, target originObject, method string,
 
 type sourcePlan struct {
 	originOnly, verifyMirror, mutable, reuseShared bool
+	mirrorOnRateLimit                              bool
 }
 
 func (p *proxy) resolveUpstream(ctx context.Context, target originObject, method string, old *record, budget int, plan sourcePlan) upstreamResult {
@@ -599,17 +604,29 @@ func (p *proxy) resolveUpstream(ctx context.Context, target originObject, method
 	authority := target.host.authorityEndpoint()
 	failed := failure{status: http.StatusNotFound}
 	sources := u.mirrors
+	originIndex := len(sources)
 	if plan.originOnly {
-		sources = nil
+		originIndex = 0
+		if !plan.mirrorOnRateLimit {
+			sources = nil
+		}
 	}
 	for i := 0; i <= len(sources); i++ {
 		source := authority
-		role := "origin"
-		if i < len(sources) {
-			source = sources[i]
-			role = "mirror"
+		fallback := i > originIndex
+		selection := resolutionStep{Event: "source_selected", Role: "origin"}
+		switch {
+		case i < originIndex:
+			source, selection.Role = sources[i], "mirror"
+		case fallback:
+			if failed.status != http.StatusTooManyRequests {
+				return upstreamResult{failure: failed}
+			}
+			source, selection.Role = sources[i-1], "mirror"
+			selection.Reason, selection.CauseStatus = "origin_rate_limited", failed.status
 		}
-		logResolution(ctx, resolutionStep{Event: "source_selected", Host: source.name, Role: role})
+		selection.Host = source.name
+		logResolution(ctx, selection)
 		var result upstreamResult
 		var stop bool
 		if plan.reuseShared && ctx.Err() == nil {
@@ -629,7 +646,7 @@ func (p *proxy) resolveUpstream(ctx context.Context, target originObject, method
 			result, stop = p.trySource(ctx, target, source, method, old, budget)
 		}
 		if result.endpoint != "" {
-			if plan.verifyMirror && source.id != u.authority.id && result.endpoint != u.authority.id && result.redirect == nil &&
+			if !fallback && plan.verifyMirror && source.id != u.authority.id && result.endpoint != u.authority.id && result.redirect == nil &&
 				(plan.mutable || result.failure.status == http.StatusNotFound) {
 				logResolution(ctx, resolutionStep{Event: "source_selected", Host: authority.name, Role: "origin", Reason: "verify_mirror"})
 				check, _ := p.trySource(ctx, target, authority, method, old, budget)
@@ -645,7 +662,9 @@ func (p *proxy) resolveUpstream(ctx context.Context, target originObject, method
 			}
 			return result
 		}
-		failed = preferFailure(failed, result.failure)
+		if !fallback {
+			failed = preferFailure(failed, result.failure)
+		}
 		if stop || ctx.Err() != nil {
 			break
 		}
